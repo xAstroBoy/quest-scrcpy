@@ -251,7 +251,28 @@ fn stream_loop(cfg: &StreamConfig, ctx: &Ctx, port: u16) -> Result<()> {
     }
 
     // Optional audio runs on its own socket/thread.
-    let audio_handle = audio.map(|(sock, meta)| crate::audio::spawn(sock, meta, ctx.stop.clone()));
+    // Its packets are also teed back here so a recording gets an audio track.
+    let (audio_tx, audio_rx) = unbounded::<(bool, Vec<u8>)>();
+    let audio_handle = audio
+        .map(|(sock, meta)| crate::audio::spawn(sock, meta, ctx.stop.clone(), Some(audio_tx)));
+    // AAC config (sent once at stream start), kept so a recording started later
+    // can still open its audio track.
+    let mut audio_config: Option<Vec<u8>> = None;
+
+    // Read the video socket on its own thread, so decode can tell when newer
+    // video is already waiting and skip showing stale frames to catch up.
+    let (video_tx, video_rx) = crossbeam_channel::bounded::<Result<server::StreamEvent>>(256);
+    std::thread::Builder::new()
+        .name("scrcpy-video-read".into())
+        .spawn(move || {
+            loop {
+                let ev = server::read_event(&mut video);
+                let failed = ev.is_err();
+                if video_tx.send(ev).is_err() || failed {
+                    break;
+                }
+            }
+        })?;
 
     // The decoder is built once we learn the resolution (a session-meta event).
     let mut decoder: Option<H264Decoder> = None;
@@ -295,9 +316,14 @@ fn stream_loop(cfg: &StreamConfig, ctx: &Ctx, port: u16) -> Result<()> {
             }
         }
 
-        let event = match server::read_event(&mut video) {
-            Ok(e) => e,
-            Err(e) => {
+        // Mux any audio that arrived since the last video event into the clip.
+        drain_audio(&audio_rx, &mut audio_config, clip.as_mut());
+
+        let event = match video_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(e)) => e,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Ok(Err(e)) => {
                 if ctx.stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -324,7 +350,10 @@ fn stream_loop(cfg: &StreamConfig, ctx: &Ctx, port: u16) -> Result<()> {
                     decoder = Some(H264Decoder::new(w, h)?);
                 }
                 let dec = decoder.as_mut().unwrap();
-                for frame in dec.decode(&pkt.data)? {
+                // Newer video already waiting: decode this one without showing
+                // it. Recordings still get every frame.
+                let show = clip.is_some() || pending_record.is_some() || video_rx.is_empty();
+                for frame in dec.decode_opt(&pkt.data, show)? {
                     frame_w = frame.width;
                     frame_h = frame.height;
 
@@ -332,7 +361,13 @@ fn stream_loop(cfg: &StreamConfig, ctx: &Ctx, port: u16) -> Result<()> {
                     if let Some((path, view)) = pending_record.take() {
                         let (ow, oh) = output_dims(&view, frame.width, frame.height);
                         match ClipEncoder::new(&path, ow, oh, cfg.max_fps, cfg.video_bit_rate) {
-                            Ok(c) => {
+                            Ok(mut c) => {
+                                // Drop audio queued before this clip, then open its
+                                // audio track so A/V start together.
+                                drain_audio(&audio_rx, &mut audio_config, None);
+                                if let Some(asc) = &audio_config {
+                                    c.set_audio_config(asc);
+                                }
                                 rec_params = view;
                                 clip = Some(c);
                                 ctx.recording.store(true, Ordering::Relaxed);
@@ -378,6 +413,7 @@ fn stream_loop(cfg: &StreamConfig, ctx: &Ctx, port: u16) -> Result<()> {
         }
     }
 
+    drain_audio(&audio_rx, &mut audio_config, clip.as_mut());
     if let Some(c) = clip.take() {
         let _ = c.finalize();
     }
@@ -386,6 +422,26 @@ fn stream_loop(cfg: &StreamConfig, ctx: &Ctx, port: u16) -> Result<()> {
         h.stop();
     }
     Ok(())
+}
+
+/// Pull every queued audio packet off the tap. Config packets are remembered
+/// (and open the clip's audio track); AUs go into the clip when one is active
+/// and are dropped otherwise.
+fn drain_audio(
+    rx: &Receiver<(bool, Vec<u8>)>,
+    config: &mut Option<Vec<u8>>,
+    mut clip: Option<&mut ClipEncoder>,
+) {
+    while let Ok((is_config, data)) = rx.try_recv() {
+        if is_config {
+            if let Some(c) = clip.as_deref_mut() {
+                c.set_audio_config(&data);
+            }
+            *config = Some(data);
+        } else if let Some(c) = clip.as_deref_mut() {
+            c.write_audio(&data);
+        }
+    }
 }
 
 /// Output (recording) dimensions for a crop, rounded to even (H.264 needs it).

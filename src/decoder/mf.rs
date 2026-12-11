@@ -91,7 +91,8 @@ impl MfDecoder {
     }
 
     /// Feed one access unit (config or frame); returns any frames it produced.
-    pub fn decode(&mut self, au: &[u8]) -> Result<Vec<Frame>> {
+    /// With `convert` false they are decoded but not converted or returned.
+    pub fn decode(&mut self, au: &[u8], convert: bool) -> Result<Vec<Frame>> {
         let sample = self.make_input_sample(au)?;
         let mut frames = Vec::new();
         unsafe {
@@ -100,12 +101,12 @@ impl MfDecoder {
                 match self.transform.ProcessInput(0, &sample, 0) {
                     Ok(()) => break,
                     Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                        self.drain(&mut frames)?;
+                        self.drain(&mut frames, convert)?;
                     }
                     Err(e) => return Err(anyhow!("ProcessInput: {e}")),
                 }
             }
-            self.drain(&mut frames)?;
+            self.drain(&mut frames, convert)?;
         }
         Ok(frames)
     }
@@ -128,7 +129,7 @@ impl MfDecoder {
         }
     }
 
-    unsafe fn drain(&mut self, frames: &mut Vec<Frame>) -> Result<()> {
+    unsafe fn drain(&mut self, frames: &mut Vec<Frame>, convert: bool) -> Result<()> {
         loop {
             // Reset our output buffer before each call.
             if let Some(s) = &self.out_sample {
@@ -149,6 +150,7 @@ impl MfDecoder {
             unsafe { ManuallyDrop::drop(&mut out[0].pSample) };
 
             match res {
+                Ok(()) if !convert => {}
                 Ok(()) => {
                     if let Some(frame) = self.read_output_frame()? {
                         frames.push(frame);

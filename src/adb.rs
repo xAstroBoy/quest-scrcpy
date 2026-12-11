@@ -238,12 +238,22 @@ impl ServerOptions {
     }
 }
 
+/// Shell prefix run before each streamer starts. Horizon OS loads Meta's
+/// `pil_switch` Vulkan layer (`ovr.pil.vklayer=1`) into every Vulkan user,
+/// and it hosts Qualcomm's qprofiler. When the hardware encoder is fed RGBA
+/// frames (any screen capture), it converts them with Vulkan inside the
+/// sandboxed `media.hwcodec` service. qprofiler's socket thread then calls
+/// `setsockopt`, which that sandbox forbids, and the whole codec service
+/// aborts with SIGSYS a few seconds into the stream. Turning the layer off
+/// stops that. Not a persistent property: a reboot restores it.
+pub const FIX_CODEC_CRASH: &str = "setprop ovr.pil.vklayer 0 2>/dev/null;";
+
 /// Spawn the scrcpy-server `app_process`. The returned [`Child`] keeps the stream
 /// alive; dropping/killing it stops mirroring on the device.
 pub fn start_server(serial: &str, opts: &ServerOptions) -> Result<Child> {
     let server_args = opts.to_args().join(" ");
     let shell_cmd = format!(
-        "CLASSPATH={DEVICE_JAR_PATH} app_process / com.genymobile.scrcpy.Server {server_args}"
+        "{FIX_CODEC_CRASH} CLASSPATH={DEVICE_JAR_PATH} app_process / com.genymobile.scrcpy.Server {server_args}"
     );
     let child = command(&["-s", serial, "shell", &shell_cmd])
         .stdout(Stdio::piped())

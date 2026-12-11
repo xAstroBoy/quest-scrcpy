@@ -31,14 +31,19 @@ impl Drop for AudioHandle {
     }
 }
 
+/// One AAC packet teed off the audio socket for recording: `(is_config, data)`.
+/// A config packet carries the AudioSpecificConfig; the rest are raw AUs.
+pub type AudioTap = crossbeam_channel::Sender<(bool, Vec<u8>)>;
+
 /// Start playback on a background thread. `stop` is shared with the video stream
-/// so both end together.
-pub fn spawn(sock: TcpStream, meta: AudioMeta, stop: Arc<AtomicBool>) -> AudioHandle {
+/// so both end together. Every packet is also sent to `tap` (if given) so the
+/// stream thread can mux it into a recording.
+pub fn spawn(sock: TcpStream, meta: AudioMeta, stop: Arc<AtomicBool>, tap: Option<AudioTap>) -> AudioHandle {
     let local_stop = stop.clone();
     let join = std::thread::Builder::new()
         .name("scrcpy-audio".into())
         .spawn(move || {
-            if let Err(e) = run(sock, meta, &local_stop) {
+            if let Err(e) = run(sock, meta, &local_stop, tap) {
                 eprintln!("[audio] {e:#}");
             }
         })
@@ -46,7 +51,7 @@ pub fn spawn(sock: TcpStream, meta: AudioMeta, stop: Arc<AtomicBool>) -> AudioHa
     AudioHandle { stop, join }
 }
 
-fn run(mut sock: TcpStream, meta: AudioMeta, stop: &Arc<AtomicBool>) -> Result<()> {
+fn run(mut sock: TcpStream, meta: AudioMeta, stop: &Arc<AtomicBool>, tap: Option<AudioTap>) -> Result<()> {
     match meta.codec_id {
         server::AUDIO_DISABLED => {
             eprintln!("[audio] device declined audio capture; video only");
@@ -62,6 +67,9 @@ fn run(mut sock: TcpStream, meta: AudioMeta, stop: &Arc<AtomicBool>) -> Result<(
     while !stop.load(Ordering::Relaxed) {
         match server::read_event(&mut sock) {
             Ok(StreamEvent::Packet(pkt)) => {
+                if let Some(t) = &tap {
+                    let _ = t.send((pkt.is_config, pkt.data.clone()));
+                }
                 if let Err(e) = player.feed(&pkt.data, pkt.is_config) {
                     eprintln!("[audio] feed error: {e:#}");
                     break;

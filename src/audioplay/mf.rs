@@ -5,11 +5,9 @@
 //! then raw access units). We decode with the MF AAC decoder and play through
 //! cpal, resampling to the output device's rate as needed.
 
-use anyhow::{Result, anyhow, bail};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::collections::VecDeque;
+use super::output::{JitterBuffer, Output};
+use anyhow::{Result, anyhow};
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex};
 
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
@@ -21,15 +19,8 @@ const MF_VERSION_VAL: u32 = 0x0002_0070;
 /// CLSID_CMSAACDecMFT — Microsoft AAC Audio Decoder.
 const CLSID_AAC_DECODER: GUID = GUID::from_u128(0x32D186A7_218F_4C75_8876_DD77273A8999);
 
-/// ~150 ms ceiling on queued audio (stereo @ 48 kHz) to bound A/V latency if
-/// decode outruns playback — small enough to stay in sync with low-latency video.
-const MAX_QUEUED_SAMPLES: usize = (48_000 * 2 * 150) / 1000;
-
 pub struct MfPlayer {
-    shared: Arc<Mutex<VecDeque<f32>>>,
-    _stream: cpal::Stream,
-    out_rate: u32,
-    out_channels: u32,
+    output: Output,
     decoder: Option<AacDecoder>,
     // Linear-resampler state (decoder rate -> output rate), canonical stereo.
     resamp_pos: f64,
@@ -38,71 +29,9 @@ pub struct MfPlayer {
 
 impl MfPlayer {
     pub fn new() -> Result<Self> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| anyhow!("no default audio output device"))?;
-        let supported = device
-            .default_output_config()
-            .map_err(|e| anyhow!("default output config: {e}"))?;
-        let out_rate = supported.sample_rate();
-        let out_channels = supported.channels() as u32;
-        let sample_format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.config();
-
-        let shared: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let cb_buf = shared.clone();
-        let err_fn = |e| eprintln!("[audio] stream error: {e}");
-
-        // We only ever queue f32; convert in the callback for i16/u16 devices.
-        let stream = match sample_format {
-            cpal::SampleFormat::F32 => device.build_output_stream(
-                config.clone(),
-                move |data: &mut [f32], _| fill(&cb_buf, data),
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I16 => device.build_output_stream(
-                config.clone(),
-                move |data: &mut [i16], _| {
-                    let mut tmp = vec![0f32; data.len()];
-                    fill(&cb_buf, &mut tmp);
-                    for (o, s) in data.iter_mut().zip(tmp) {
-                        *o = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::U16 => device.build_output_stream(
-                config.clone(),
-                move |data: &mut [u16], _| {
-                    let mut tmp = vec![0f32; data.len()];
-                    fill(&cb_buf, &mut tmp);
-                    for (o, s) in data.iter_mut().zip(tmp) {
-                        let v = (s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32;
-                        *o = v as u16;
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            other => bail!("unsupported output sample format: {other:?}"),
-        }
-        .map_err(|e| anyhow!("build output stream: {e}"))?;
-
-        stream.play().map_err(|e| anyhow!("stream.play: {e}"))?;
-        eprintln!("[audio] output {out_rate} Hz x{out_channels} ({sample_format:?})");
-
-        Ok(Self {
-            shared,
-            _stream: stream,
-            out_rate,
-            out_channels,
-            decoder: None,
-            resamp_pos: 0.0,
-            prev: [0.0; 2],
-        })
+        // Same apartment as the decoder below, whichever thread we're created on.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Ok(Self { output: Output::open()?, decoder: None, resamp_pos: 0.0, prev: [0.0; 2] })
     }
 
     pub fn feed(&mut self, data: &[u8], is_config: bool) -> Result<()> {
@@ -137,12 +66,10 @@ impl MfPlayer {
             [l, r]
         };
 
-        let ratio = dec_rate as f64 / self.out_rate as f64;
-        let mut out = self.shared.lock().unwrap();
-        // Drop backlog if we're too far ahead (keeps latency in check).
-        if out.len() > MAX_QUEUED_SAMPLES {
-            out.clear();
-        }
+        let channels = self.output.channels;
+        let mut out = self.output.buffer.lock().unwrap();
+        // Source frames per output frame, nudged to track the two clocks' drift.
+        let ratio = dec_rate as f64 / self.output.rate as f64 * out.drift_correction();
 
         let mut pos = self.resamp_pos;
         while pos < frames as f64 {
@@ -152,36 +79,30 @@ impl MfPlayer {
             let b = src(idx.min(frames - 1));
             let l = a[0] + (b[0] - a[0]) * frac;
             let r = a[1] + (b[1] - a[1]) * frac;
-            push_frame(&mut out, l, r, self.out_channels);
+            push_frame(&mut out, l, r, channels);
             pos += ratio;
         }
+        out.trim();
         // Carry fractional position into the next buffer.
         self.resamp_pos = pos - frames as f64;
         self.prev = src(frames - 1);
     }
 }
 
-fn push_frame(out: &mut VecDeque<f32>, l: f32, r: f32, channels: u32) {
+fn push_frame(out: &mut JitterBuffer, l: f32, r: f32, channels: u32) {
     match channels {
-        1 => out.push_back((l + r) * 0.5),
+        1 => out.push((l + r) * 0.5),
         2 => {
-            out.push_back(l);
-            out.push_back(r);
+            out.push(l);
+            out.push(r);
         }
         n => {
-            out.push_back(l);
-            out.push_back(r);
+            out.push(l);
+            out.push(r);
             for _ in 2..n {
-                out.push_back(0.0);
+                out.push(0.0);
             }
         }
-    }
-}
-
-fn fill(shared: &Arc<Mutex<VecDeque<f32>>>, data: &mut [f32]) {
-    let mut q = shared.lock().unwrap();
-    for d in data.iter_mut() {
-        *d = q.pop_front().unwrap_or(0.0);
     }
 }
 
@@ -355,5 +276,30 @@ impl Drop for AacDecoder {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::time::Duration;
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    use windows::Win32::System::Threading::{PTP_CALLBACK_INSTANCE, TrySubmitThreadpoolCallback};
+
+    unsafe extern "system" fn leave_thread_in_sta(_: PTP_CALLBACK_INSTANCE, _: *mut c_void) {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        std::thread::sleep(Duration::from_millis(300)); // keep this thread busy so others spawn
+    }
+
+    /// Needs a real audio device, so run it with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn opens_while_pool_threads_are_in_the_wrong_apartment() {
+        for _ in 0..64 {
+            let _ = unsafe { TrySubmitThreadpoolCallback(Some(leave_thread_in_sta), None, None) };
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        MfPlayer::new().expect("audio output should open despite the pool state");
     }
 }

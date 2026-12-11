@@ -47,6 +47,9 @@ public class FlatStream {
     static int W = 1280, H = 720, BITRATE = 12_000_000, FPS = 60;
     /// `-a 0` disables audio capture entirely (honours the client's audio toggle).
     static boolean AUDIO = true;
+    /// `-v 0`: audio only (PC as an audio relay). No capture display, no video
+    /// encoder: just the header, then audio packets.
+    static boolean VIDEO = true;
     static volatile boolean running = true;
 
     public static void main(String[] a) {
@@ -57,6 +60,7 @@ public class FlatStream {
                 case "-b": BITRATE = Integer.parseInt(a[i + 1]); break;
                 case "-f": FPS = Integer.parseInt(a[i + 1]); break;
                 case "-a": AUDIO = !"0".equals(a[i + 1]); break;
+                case "-v": VIDEO = !"0".equals(a[i + 1]); break;
             }
         }
         try { run(); } catch (Throwable t) { Log.e(TAG, "FATAL", t); System.exit(1); }
@@ -83,6 +87,11 @@ public class FlatStream {
                 .getMethod("createProjectionToken", Class.forName("horizonos.view.VolumetricWindowToken"))
                 .invoke(ext, new Object[]{null});
         log("mediaProjection=" + mp);
+
+        if (!VIDEO) {
+            runAudioOnly(mp);
+            return;
+        }
 
         // Match the capture to the real flat-view aspect ratio, fit inside the
         // requested WxH *box*. AUTO_MIRROR scales the source to fit our virtual
@@ -171,33 +180,49 @@ public class FlatStream {
         out.writeInt(H);
         out.flush();
         log("streaming " + W + "x" + H + " to stdout");
+        // All packets go through one writer thread, so a slow pipe (wireless adb
+        // stalls) never blocks the encoders: audio keeps being captured, and
+        // stale video is dropped here instead of arriving late.
+        final Writer writer = new Writer(out);
+        writer.start();
         if (AUDIO) {
-            startAudioCapture(out, mp); // best-effort device audio -> AAC, interleaved
+            startAudioCapture(writer, mp); // best-effort device audio -> AAC, interleaved
         } else {
             log("audio: disabled by client (-a 0)");
         }
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        long frames = 0, bytes = 0;
+        long frames = 0, bytes = 0, dropped = 0;
+        // After a drop, every following frame depends on one the host never got,
+        // so skip until a key frame (which we ask the encoder for right away).
+        boolean skipping = false;
+        // Video allowed to queue behind the pipe before we start dropping.
+        final int maxVideoBacklog = Math.max(4, FPS / 4);
         try {
-            while (true) {
+            while (writer.alive) {
                 int idx = enc.dequeueOutputBuffer(info, 250_000);
                 if (idx >= 0) {
                     if (info.size > 0) {
-                        ByteBuffer buf = enc.getOutputBuffer(idx);
-                        buf.position(info.offset);
-                        buf.limit(info.offset + info.size);
-                        byte[] data = new byte[info.size];
-                        buf.get(data);
-                        synchronized (out) {
-                            out.writeByte(0); // 0 = video access unit
-                            out.writeInt(data.length);
-                            out.write(data);
-                            out.flush();
+                        boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                        boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                        if (!isConfig && !key && !skipping && writer.videoBacklog() >= maxVideoBacklog) {
+                            skipping = true;
+                            requestKeyFrame(enc);
                         }
-                        frames++;
-                        bytes += data.length;
-                        if ((frames & 127) == 0) log("frames=" + frames + " bytes=" + bytes);
+                        if (skipping && key) skipping = false;
+                        if (isConfig || !skipping) {
+                            ByteBuffer buf = enc.getOutputBuffer(idx);
+                            buf.position(info.offset);
+                            buf.limit(info.offset + info.size);
+                            byte[] data = new byte[info.size];
+                            buf.get(data);
+                            writer.put(0, data); // 0 = video access unit
+                            frames++;
+                            bytes += data.length;
+                            if ((frames & 127) == 0) log("frames=" + frames + " bytes=" + bytes + " dropped=" + dropped);
+                        } else {
+                            dropped++;
+                        }
                     }
                     enc.releaseOutputBuffer(idx, false);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
@@ -205,6 +230,7 @@ public class FlatStream {
                     log("encoder format=" + enc.getOutputFormat());
                 }
             }
+            log("stream ended: pipe closed");
         } catch (Exception e) {
             log("stream ended: " + e);
         } finally {
@@ -212,14 +238,93 @@ public class FlatStream {
             try { enc.stop(); enc.release(); } catch (Throwable ignore) {}
             try { vd.release(); } catch (Throwable ignore) {}
         }
-        log("done frames=" + frames);
+        log("done frames=" + frames + " dropped=" + dropped);
         System.exit(0);
+    }
+
+    /// Audio-relay mode: same stream format, but no video packets ever follow.
+    static void runAudioOnly(MediaProjection mp) throws Exception {
+        DataOutputStream out = new DataOutputStream(
+                new BufferedOutputStream(new FileOutputStream(FileDescriptor.out), 1 << 16));
+        out.writeByte('Q'); out.writeByte('F'); out.writeByte('L'); out.writeByte('T');
+        out.writeInt(W);
+        out.writeInt(H);
+        out.flush();
+        log("audio-only stream");
+        Writer writer = new Writer(out);
+        writer.start();
+        startAudioCapture(writer, mp);
+        while (writer.alive) Thread.sleep(500);
+        log("audio-only stream ended");
+        System.exit(0);
+    }
+
+    static void requestKeyFrame(MediaCodec enc) {
+        try {
+            android.os.Bundle p = new android.os.Bundle();
+            p.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+            enc.setParameters(p);
+        } catch (Throwable ignore) {}
+    }
+
+    /// Owns stdout. Packets are queued by the encoder threads and written here,
+    /// flushing only once the queue is empty so bursts go out in one write.
+    static final class Writer extends Thread {
+        private final DataOutputStream out;
+        private final java.util.ArrayDeque<Object[]> queue = new java.util.ArrayDeque<>();
+        private int videoQueued = 0;
+        volatile boolean alive = true;
+
+        Writer(DataOutputStream out) {
+            super("stdout-writer");
+            this.out = out;
+            setDaemon(true);
+        }
+
+        synchronized void put(int kind, byte[] data) {
+            if (!alive) return;
+            queue.addLast(new Object[]{kind, data});
+            if (kind == 0) videoQueued++;
+            notifyAll();
+        }
+
+        synchronized int videoBacklog() {
+            return videoQueued;
+        }
+
+        private synchronized Object[] take(boolean wait) throws InterruptedException {
+            while (wait && queue.isEmpty()) wait();
+            Object[] p = queue.pollFirst();
+            if (p != null && (Integer) p[0] == 0) videoQueued--;
+            return p;
+        }
+
+        @Override public void run() {
+            try {
+                while (true) {
+                    Object[] p = take(true);
+                    while (p != null) {
+                        byte[] d = (byte[]) p[1];
+                        out.writeByte((Integer) p[0]);
+                        out.writeInt(d.length);
+                        out.write(d);
+                        p = take(false);
+                    }
+                    out.flush();
+                }
+            } catch (Exception e) {
+                log("writer stopped: " + e);
+            } finally {
+                alive = false;
+                running = false;
+            }
+        }
     }
 
     /// Best-effort: capture the device's playback audio (via the same projection),
     /// encode AAC, and interleave it into the stdout stream as kind 1 (frame) /
     /// kind 2 (codec config). If anything fails, video keeps streaming.
-    static void startAudioCapture(final DataOutputStream out, final MediaProjection mp) {
+    static void startAudioCapture(final Writer out, final MediaProjection mp) {
         Thread t = new Thread(new Runnable() {
             public void run() {
                 final int SR = 48000;
@@ -296,12 +401,7 @@ public class FlatStream {
                                 ob.get(d);
                                 int kind = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0 ? 2 : 1;
                                 if (kind == 1) aacFrames++;
-                                synchronized (out) {
-                                    out.writeByte(kind);
-                                    out.writeInt(d.length);
-                                    out.write(d);
-                                    out.flush();
-                                }
+                                out.put(kind, d);
                             }
                             aenc.releaseOutputBuffer(oi, false);
                         }

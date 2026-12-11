@@ -9,8 +9,11 @@
 mod ffmpeg;
 #[cfg(windows)]
 mod mf;
+mod output;
 
 use anyhow::Result;
+
+pub use output::{health, scope_snapshot, set_muted};
 
 pub enum AacPlayer {
     Ffmpeg(ffmpeg::FfmpegPlayer),

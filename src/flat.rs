@@ -10,7 +10,7 @@ use crate::decoder::{Frame, H264Decoder};
 use crate::recorder::ClipEncoder;
 use crate::stream::{FrameSlot, Status};
 use anyhow::{Context, Result, anyhow, bail};
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -18,6 +18,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Packets the pipe reader may run ahead of video decode: about 2 s of stream.
+/// Past that it waits, which pushes back on the agent instead of growing memory.
+const PACKET_BACKLOG: usize = 256;
+/// Wait between attempts to open the audio output after one fails.
+const AUDIO_RETRY: Duration = Duration::from_secs(2);
+
+/// `(kind, data)` as read by [`read_packet`].
+type Packet = (u8, Vec<u8>);
 
 /// GUI -> flat-thread recording commands.
 enum FlatRec {
@@ -96,10 +105,20 @@ fn kill_device_agent(serial: &str) {
 }
 
 /// Launch the agent over `adb exec-out` (binary stdout = the H.264 stream).
-fn spawn_agent(serial: &str, w: u32, h: u32, bitrate: u32, fps: u32, audio: bool) -> Result<Child> {
+fn spawn_agent(
+    serial: &str,
+    w: u32,
+    h: u32,
+    bitrate: u32,
+    fps: u32,
+    audio: bool,
+    video: bool,
+) -> Result<Child> {
     let a = if audio { 1 } else { 0 };
+    let v = if video { 1 } else { 0 };
+    let fix = adb::FIX_CODEC_CRASH;
     let shell = format!(
-        "CLASSPATH={AGENT_DEVICE_PATH} app_process /system/bin {AGENT_MAIN} -w {w} -h {h} -b {bitrate} -f {fps} -a {a}"
+        "{fix} CLASSPATH={AGENT_DEVICE_PATH} app_process /system/bin {AGENT_MAIN} -w {w} -h {h} -b {bitrate} -f {fps} -a {a} -v {v}"
     );
     adb_cmd(&["-s", serial, "exec-out", &shell])
         .stdout(Stdio::piped())
@@ -151,7 +170,7 @@ fn read_dims<R: Read>(r: &mut R) -> Result<(u32, u32)> {
 
 /// Read one `[u8 kind][u32 len][data]` packet. kind: 0 = video access unit,
 /// 1 = audio AAC frame, 2 = audio AAC codec config. None on clean EOF.
-fn read_packet<R: Read>(r: &mut R) -> Result<Option<(u8, Vec<u8>)>> {
+fn read_packet<R: Read>(r: &mut R) -> Result<Option<Packet>> {
     let mut kind = [0u8; 1];
     match r.read_exact(&mut kind) {
         Ok(()) => {}
@@ -169,6 +188,134 @@ fn read_packet<R: Read>(r: &mut R) -> Result<Option<(u8, Vec<u8>)>> {
     Ok(Some((kind[0], data)))
 }
 
+/// What the pipe reader hands the decode loop.
+struct PipeChannels {
+    /// Video access units (and the pipe's end/error), latency-guarded.
+    video: Receiver<Result<Vec<u8>>>,
+    /// Every audio packet, for muxing into a recording.
+    audio: Receiver<Packet>,
+}
+
+/// Read the agent's pipe on its own thread and play audio on another. Audio and
+/// video share the pipe, so the reader must never wait on video decode: audio
+/// would starve with it. Video that decode can't keep up with is dropped (see
+/// [`LagGuard`](crate::pacing::LagGuard)) instead of queuing up as lag.
+fn spawn_pipe_reader<R: Read + Send + 'static>(mut pipe: R, fps: u32) -> Result<PipeChannels> {
+    let (play_tx, play_rx) = unbounded::<Packet>();
+    std::thread::Builder::new()
+        .name("flat-audio".into())
+        .spawn(move || play_audio(play_rx))
+        .context("spawn flat audio thread")?;
+
+    // About half a second of video may wait for decode before we skip ahead.
+    let max_lag = (fps as usize / 2).max(8);
+    let (video_tx, video_rx) = bounded(PACKET_BACKLOG);
+    let (rec_tx, rec_rx) = unbounded::<Packet>();
+    std::thread::Builder::new()
+        .name("flat-pipe".into())
+        .spawn(move || {
+            let mut guard = crate::pacing::LagGuard::new(max_lag);
+            let mut reported = 0u64;
+            loop {
+                match read_packet(&mut pipe) {
+                    Ok(Some((0, au))) => {
+                        if !guard.admit(&au, video_tx.len()) {
+                            if guard.dropped >= reported + 30 {
+                                reported = guard.dropped;
+                                flat_log(&format!("decode behind: skipped {} frames to stay live", guard.dropped));
+                            }
+                            continue;
+                        }
+                        if video_tx.send(Ok(au)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some(packet)) => {
+                        let _ = rec_tx.send(packet.clone());
+                        let _ = play_tx.send(packet);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = video_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        })
+        .context("spawn flat pipe thread")?;
+    Ok(PipeChannels { video: video_rx, audio: rec_rx })
+}
+
+/// Plays the stream's audio packets until the pipe reader stops.
+fn play_audio(packets: Receiver<Packet>) {
+    // Created lazily on the first audio packet (the agent sends config first).
+    let mut audio: Option<crate::audioplay::AacPlayer> = None;
+    // Has the current player been given the AAC config yet?
+    let mut player_configured = false;
+    // The AAC config arrives once, so re-enabling audio later still needs it.
+    let mut audio_config: Option<Vec<u8>> = None;
+    let mut audio_pkts = 0u64;
+    let mut init_failures = 0u32;
+    let mut retry_at = Instant::now();
+    let mut last_report = Instant::now();
+
+    for (kind, data) in packets {
+        if last_report.elapsed() >= Duration::from_secs(10) {
+            last_report = Instant::now();
+            let (underruns, trims, queued) = crate::audioplay::health();
+            flat_log(&format!(
+                "audio health: {audio_pkts} packets, {underruns} dropouts, {trims} cuts, {queued} ms queued"
+            ));
+        }
+        if kind == 2 {
+            audio_config = Some(data.clone());
+        }
+        // Always decode, even when muted: the mute only silences the speakers
+        // (see `audioplay::set_muted`), so the waveform stays live.
+        audio_pkts += 1;
+        if audio_pkts == 1 {
+            flat_log(&format!("first audio packet from agent (kind={kind}, {} bytes)", data.len()));
+        }
+        if audio.is_none() {
+            if Instant::now() < retry_at {
+                continue;
+            }
+            match crate::audioplay::AacPlayer::new() {
+                Ok(p) => {
+                    flat_log(&format!("audio player created (after {init_failures} failed tries)"));
+                    audio = Some(p);
+                    player_configured = false;
+                    init_failures = 0;
+                }
+                Err(e) => {
+                    if init_failures == 0 {
+                        flat_log(&format!("audio init FAILED, will keep retrying: {e:#}"));
+                    }
+                    init_failures += 1;
+                    retry_at = Instant::now() + AUDIO_RETRY;
+                    continue;
+                }
+            }
+        }
+        if let Some(p) = audio.as_mut() {
+            // A player made after the config packet went by still needs it.
+            if !player_configured {
+                if let Some(asc) = audio_config.as_ref() {
+                    if let Err(e) = p.feed(asc, true) {
+                        flat_log(&format!("audio config feed error: {e:#}"));
+                    }
+                    player_configured = true;
+                }
+            }
+            if kind == 1 {
+                if let Err(e) = p.feed(&data, false) {
+                    flat_log(&format!("audio feed error: {e:#}"));
+                }
+            }
+        }
+    }
+}
+
 /// Headless: capture the live flat view for `seconds`, save the latest frame to
 /// PNG. Proves the whole pipeline (agent -> exec-out -> decode) end to end.
 pub fn run_flat_shot(
@@ -182,7 +329,7 @@ pub fn run_flat_shot(
 ) -> Result<()> {
     push_agent(serial)?;
     // Headless one-shot: video only, no need to capture audio.
-    let mut child = spawn_agent(serial, w, h, bitrate, fps, false)?;
+    let mut child = spawn_agent(serial, w, h, bitrate, fps, false, true)?;
     drain_stderr(&mut child);
     let mut stdout = child.stdout.take().context("agent stdout missing")?;
 
@@ -225,6 +372,8 @@ pub struct FlatConfig {
     pub max_size: u32,
     pub bitrate: u32,
     pub fps: u32,
+    /// False = audio only (the PC as an audio relay): no capture or video.
+    pub video: bool,
 }
 
 pub struct FlatHandle {
@@ -234,23 +383,15 @@ pub struct FlatHandle {
     pub slot: Arc<Mutex<FrameSlot>>,
     pub status: Arc<Mutex<Status>>,
     pub config: FlatConfig,
-    /// Live audio toggle — flipped from the GUI without reconnecting.
-    audio_enabled: Arc<AtomicBool>,
     record_tx: Sender<FlatRec>,
     recording: Arc<AtomicBool>,
 }
 
 impl FlatHandle {
-    pub fn start(
-        serial: String,
-        w: u32,
-        h: u32,
-        bitrate: u32,
-        fps: u32,
-        audio: bool,
-        repaint: egui::Context,
-    ) -> Self {
-        let audio_enabled = Arc::new(AtomicBool::new(audio));
+    pub fn start(serial: String, config: FlatConfig, repaint: egui::Context) -> Self {
+        // A square bounding box: the agent fits the real flat-view aspect in it.
+        let FlatConfig { max_size: w, bitrate, fps, video } = config;
+        let h = w;
         let stop = Arc::new(AtomicBool::new(false));
         let slot = Arc::new(Mutex::new(FrameSlot::default()));
         let status = Arc::new(Mutex::new(Status::Connecting));
@@ -259,14 +400,13 @@ impl FlatHandle {
         let (record_tx, record_rx) = unbounded();
 
         let join = {
-            let (stop, slot, status, child, serial, recording, audio_enabled) = (
+            let (stop, slot, status, child, serial, recording) = (
                 stop.clone(),
                 slot.clone(),
                 status.clone(),
                 child.clone(),
                 serial.clone(),
                 recording.clone(),
-                audio_enabled.clone(),
             );
             std::thread::Builder::new()
                 .name("flat-stream".into())
@@ -280,7 +420,7 @@ impl FlatHandle {
                     while !stop.load(Ordering::Relaxed) {
                         let started = Instant::now();
                         let result = run_gui(
-                            &serial, w, h, bitrate, fps, &audio_enabled, &stop, &slot, &status,
+                            &serial, w, h, bitrate, fps, video, &stop, &slot, &status,
                             &child, &recording, &record_rx, &repaint,
                         );
                         // Tear down this attempt's child before retrying.
@@ -311,6 +451,15 @@ impl FlatHandle {
                             waited += Duration::from_millis(100);
                         }
                         backoff = (backoff * 2).min(cap);
+
+                        // Wireless adb drops the device entirely now and then;
+                        // re-attach it (once per retry) so the next try can work.
+                        if serial.contains(':') && !stop.load(Ordering::Relaxed) {
+                            match adb::connect(&serial) {
+                                Ok(msg) => flat_log(&format!("re-attached {serial}: {msg}")),
+                                Err(e) => flat_log(&format!("re-attach {serial} failed: {e:#}")),
+                            }
+                        }
                     }
                     recording.store(false, Ordering::Relaxed);
                     if let Some(c) = child.lock().unwrap().as_mut() {
@@ -327,17 +476,10 @@ impl FlatHandle {
             child,
             slot,
             status,
-            config: FlatConfig { max_size: w, bitrate, fps },
-            audio_enabled,
+            config,
             record_tx,
             recording,
         }
-    }
-
-    /// Mute/unmute the stream's audio live (no reconnect). The agent keeps
-    /// sending it; we just stop playing/recording it.
-    pub fn set_audio_enabled(&self, on: bool) {
-        self.audio_enabled.store(on, Ordering::Relaxed);
     }
 
     pub fn status(&self) -> Status {
@@ -381,7 +523,7 @@ fn run_gui(
     h: u32,
     bitrate: u32,
     fps: u32,
-    audio_enabled: &Arc<AtomicBool>,
+    video: bool,
     stop: &Arc<AtomicBool>,
     slot: &Arc<Mutex<FrameSlot>>,
     status: &Arc<Mutex<Status>>,
@@ -397,7 +539,7 @@ fn run_gui(
     push_agent(serial)?;
     // Always ask the agent for audio; muting is decided client-side so the
     // toggle takes effect instantly instead of needing a reconnect.
-    let mut child = spawn_agent(serial, w, h, bitrate, fps, true)?;
+    let mut child = spawn_agent(serial, w, h, bitrate, fps, true, video)?;
     drain_stderr(&mut child);
     let mut stdout = child.stdout.take().context("agent stdout missing")?;
     *child_slot.lock().unwrap() = Some(child);
@@ -411,12 +553,7 @@ fn run_gui(
     *status.lock().unwrap() = Status::Streaming { width: w, height: h, fps: 0.0 };
     repaint.request_repaint();
 
-    // Audio plays through the same AAC player the scrcpy path uses; created
-    // lazily on the first audio packet (the agent sends config first).
-    let mut audio: Option<crate::audioplay::AacPlayer> = None;
-    let mut audio_pkts = 0u64;
-    // Has the current player been given the AAC config yet?
-    let mut player_configured = false;
+    let pipe = spawn_pipe_reader(stdout, fps)?;
     // Recording: the flat frames are already what's on screen, so just re-encode
     // them (RGBA->BGRA) to MP4. Created on the first frame after a Start command.
     let mut clip: Option<ClipEncoder> = None;
@@ -449,74 +586,38 @@ fn run_gui(
             }
         }
 
-        let (kind, data) = match read_packet(&mut stdout) {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(e) => {
+        // Audio: 1 = AAC frame, 2 = AAC codec config. Playback happens on the
+        // audio thread; this loop only muxes it into an active recording.
+        // Recordings always get audio, even with the speakers muted.
+        while let Ok((kind, data)) = pipe.audio.try_recv() {
+            if kind == 2 {
+                flat_log(&format!("AAC config received ({} bytes)", data.len()));
+                if let Some(enc) = clip.as_mut() {
+                    enc.set_audio_config(&data);
+                }
+                audio_config = Some(data);
+            } else if let Some(enc) = clip.as_mut() {
+                enc.write_audio(&data);
+            }
+        }
+
+        // Wake now and then even without video, so record commands and audio
+        // muxing aren't held up by a static screen.
+        let data = match pipe.video.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(au)) => au,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break, // pipe closed
+            Ok(Err(e)) => {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 return Err(e);
             }
         };
-        if kind != 0 {
-            // 1 = AAC frame, 2 = AAC codec config.
-            // Always remember the config: it arrives once, so re-enabling audio
-            // later still needs it to (re)configure the player.
-            if kind == 2 {
-                audio_config = Some(data.clone());
-                flat_log(&format!("AAC config received ({} bytes)", data.len()));
-            }
-            if !audio_enabled.load(Ordering::Relaxed) {
-                // Muted: drop the player so re-enabling starts clean.
-                if audio.is_some() {
-                    flat_log("audio muted by toggle");
-                    audio = None;
-                    player_configured = false;
-                }
-                continue;
-            }
-            audio_pkts += 1;
-            if audio_pkts == 1 {
-                flat_log(&format!("first audio packet from agent (kind={kind}, {} bytes)", data.len()));
-            }
-            // Mux audio into an active recording (config first, then frames).
-            if let Some(enc) = clip.as_mut() {
-                if kind == 2 {
-                    enc.set_audio_config(&data);
-                } else {
-                    enc.write_audio(&data);
-                }
-            }
-            if audio.is_none() {
-                match crate::audioplay::AacPlayer::new() {
-                    Ok(p) => {
-                        flat_log("audio player created");
-                        audio = Some(p);
-                        player_configured = false;
-                    }
-                    Err(e) => flat_log(&format!("audio init FAILED: {e:#}")),
-                }
-            }
-            if let Some(p) = audio.as_mut() {
-                // A player made after the config packet went by still needs it.
-                if !player_configured {
-                    if let Some(asc) = audio_config.as_ref() {
-                        if let Err(e) = p.feed(asc, true) {
-                            flat_log(&format!("audio config feed error: {e:#}"));
-                        }
-                        player_configured = true;
-                    }
-                }
-                if kind == 1 {
-                    if let Err(e) = p.feed(&data, false) {
-                        flat_log(&format!("audio feed error: {e:#}"));
-                    }
-                }
-            }
-            continue;
-        }
-        for frame in dec.decode(&data)? {
+        // Newer video already waiting: decode this one (later frames need it)
+        // but skip converting and showing it. Recordings want every frame.
+        let show = clip.is_some() || pending_record.is_some() || pipe.video.is_empty();
+        for frame in dec.decode_opt(&data, show)? {
             let (fw, fh) = (frame.width, frame.height);
 
             // Start a pending recording now that we know the frame size.

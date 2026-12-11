@@ -67,6 +67,8 @@ pub struct App {
     last_frame: Option<Frame>,
     /// Transient feedback for capture actions (screenshot/record paths).
     capture_msg: Option<String>,
+    /// Show the live audio waveform strip under the toolbar.
+    show_wave: bool,
 
     /// Crop window in normalised texture coordinates (0..1).
     uv: Rect,
@@ -141,6 +143,7 @@ impl App {
             tex_size: [0, 0],
             last_frame: None,
             capture_msg: None,
+            show_wave: true,
             uv: Rect::from_min_max(
                 pos2(cfg.uv[0], cfg.uv[1]),
                 pos2(cfg.uv[2], cfg.uv[3]),
@@ -168,7 +171,16 @@ impl App {
             if app.devices.iter().any(|d| d.serial == s) {
                 app.selected_serial = Some(s);
                 app.request_display_fetch();
+            } else if s.contains(':') {
+                // A Wi-Fi address that isn't connected yet: try it first.
+                app.remotes.retain(|r| r != &s);
+                app.remotes.insert(0, s);
             }
+        }
+        // Nothing online: reconnect the saved Wi-Fi headsets (one `adb connect`
+        // each, in the background), then pick the most recently used one.
+        if !app.devices.iter().any(|d| d.state == "device") {
+            app.start_connect_all(cc.egui_ctx.clone());
         }
         app
     }
@@ -257,8 +269,18 @@ impl App {
         }
     }
 
+    /// Save a Wi-Fi headset (ip:port) we stream from, most recent first, so the
+    /// next launch can reconnect it however it was first attached.
+    fn remember_remote(&mut self, serial: &str) {
+        if serial.contains(':') {
+            self.remotes.retain(|r| r != serial);
+            self.remotes.insert(0, serial.to_string());
+        }
+    }
+
     fn connect(&mut self, ctx: &egui::Context) {
         let Some(serial) = self.selected_serial.clone() else { return };
+        self.remember_remote(&serial);
         self.stream = None; // drop & stop any existing session first
         self.texture = None;
         self.last_frame = None;
@@ -267,9 +289,11 @@ impl App {
             serial,
             display_id: self.settings.display_id,
             max_size: self.settings.max_size,
-            video_bit_rate: self.settings.bitrate_mbps * 1_000_000,
+            video_bit_rate: self.video_bit_rate(),
             max_fps: self.settings.max_fps,
-            audio: self.settings.audio,
+            // Always capture audio: the 🔊 toggle only mutes the speakers (live),
+            // so recordings and the waveform still get it.
+            audio: true,
             audio_bit_rate: 128_000,
         };
         self.stream = Some(StreamHandle::start(cfg, ctx.clone()));
@@ -286,7 +310,13 @@ impl App {
     /// environment + panels) captured by the unrooted on-device agent. No lens
     /// de-warp or crop — the device composites it flat for us.
     fn connect_flat(&mut self, ctx: &egui::Context) {
+        self.connect_flat_mode(ctx, true);
+    }
+
+    /// `video` false = audio only: the PC just plays the headset's sound.
+    fn connect_flat_mode(&mut self, ctx: &egui::Context, video: bool) {
         let Some(serial) = self.selected_serial.clone() else { return };
+        self.remember_remote(&serial);
         self.stream = None;
         self.flat = None;
         self.texture = None;
@@ -301,16 +331,8 @@ impl App {
         // bounding box (max_size × max_size); the agent fits the real flat-view
         // aspect inside it, so the longer side reaches max_size whatever the
         // shape — no forced 16:9 that would letterbox/crop the view.
-        let cfg = self.flat_config();
-        self.flat = Some(crate::flat::FlatHandle::start(
-            serial,
-            cfg.max_size,
-            cfg.max_size, // square bounding box; the agent fits the real aspect in it
-            cfg.bitrate,
-            cfg.fps,
-            self.settings.audio, // initial mute state; toggled live afterwards
-            ctx.clone(),
-        ));
+        let cfg = crate::flat::FlatConfig { video, ..self.flat_config() };
+        self.flat = Some(crate::flat::FlatHandle::start(serial, cfg, ctx.clone()));
     }
 
     /// Apply the baked-in "good Quest 3 view" in one click.
@@ -386,14 +408,28 @@ impl App {
         match res {
             Ok(msg) => {
                 self.capture_msg = Some(format!("🔗 {msg}"));
-                if !self.remotes.contains(&addr) {
-                    self.remotes.push(addr.clone());
-                }
                 self.refresh_devices();
-                // Prefer the freshly-connected device.
-                if self.devices.iter().any(|d| d.serial == addr && d.state == "device") {
-                    self.selected_serial = Some(addr);
-                    self.request_display_fetch();
+                // "*" = every saved address was tried; prefer the most recently
+                // used one that came up. Otherwise the address just connected.
+                let pick = if addr == "*" {
+                    self.remotes
+                        .iter()
+                        .find(|r| self.devices.iter().any(|d| &d.serial == *r && d.state == "device"))
+                        .cloned()
+                } else {
+                    // Remember it, most recent first.
+                    self.remotes.retain(|r| r != &addr);
+                    self.remotes.insert(0, addr.clone());
+                    self.devices
+                        .iter()
+                        .any(|d| d.serial == addr && d.state == "device")
+                        .then_some(addr)
+                };
+                if let Some(serial) = pick {
+                    if self.selected_serial.as_ref() != Some(&serial) {
+                        self.selected_serial = Some(serial);
+                        self.request_display_fetch();
+                    }
                 }
             }
             Err(e) => self.capture_msg = Some(format!("Connect failed: {e}")),
@@ -487,25 +523,46 @@ impl App {
         // The flat view has its own knobs (size/bitrate/fps/audio) — it needs a
         // reconnect to pick up changes just like the panel mirror does.
         if let Some(f) = &self.flat {
-            let want = self.flat_config();
-            return f.config == want;
+            if !f.config.video {
+                return true; // audio only: the video knobs don't apply
+            }
+            return f.config == self.flat_config();
         }
         let Some(s) = &self.stream else { return false };
         s.config.display_id == self.settings.display_id
             && s.config.max_size == self.settings.max_size
-            && s.config.video_bit_rate == self.settings.bitrate_mbps * 1_000_000
+            && s.config.video_bit_rate == self.video_bit_rate()
             && s.config.max_fps == self.settings.max_fps
-            && s.config.audio == self.settings.audio
     }
 
     /// The flat-view parameters implied by the current settings. Audio isn't
-    /// here — it's applied live (see `set_audio_enabled`), no reconnect needed.
+    /// here — mute is applied live (see `audioplay::set_muted`), no reconnect.
     fn flat_config(&self) -> crate::flat::FlatConfig {
-        crate::flat::FlatConfig {
-            max_size: if self.settings.max_size >= 640 { self.settings.max_size } else { 1920 },
-            bitrate: self.settings.bitrate_mbps.max(2) * 1_000_000,
-            fps: if self.settings.max_fps > 0 { self.settings.max_fps } else { 72 },
+        let max_size = if self.settings.max_size >= 640 { self.settings.max_size } else { 1920 };
+        let fps = if self.settings.max_fps > 0 { self.settings.max_fps } else { 72 };
+        let bitrate = if self.settings.bitrate_mbps == 0 {
+            auto_bit_rate(max_size, fps)
+        } else {
+            self.settings.bitrate_mbps.max(2) * 1_000_000
+        };
+        crate::flat::FlatConfig { max_size, bitrate, fps, video: true }
+    }
+
+    /// The mirror's video bitrate in bit/s; `bitrate_mbps == 0` means Auto.
+    fn video_bit_rate(&self) -> u32 {
+        if self.settings.bitrate_mbps == 0 {
+            // "Full panel" has no cap; size Auto for the Quest 3 panel (~2064px).
+            let size = if self.settings.max_size == 0 { 2064 } else { self.settings.max_size };
+            let fps = if self.settings.max_fps > 0 { self.settings.max_fps } else { 72 };
+            auto_bit_rate(size, fps)
+        } else {
+            self.settings.bitrate_mbps * 1_000_000
         }
+    }
+
+    /// Bitrate (bit/s) the stream is actually using, for the Auto label.
+    fn active_bit_rate(&self) -> u32 {
+        if self.flat.is_some() { self.flat_config().bitrate } else { self.video_bit_rate() }
     }
 
     /// Pull the newest decoded frame into the GPU texture, if any.
@@ -543,18 +600,27 @@ impl App {
 impl eframe::App for App {
     // Non-painting work runs here, before `ui`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.want_autostart && self.selected_serial.is_some() && self.stream.is_none() {
+        if self.want_autostart
+            && !self.connecting
+            && self.selected_serial.is_some()
+            && self.stream.is_none()
+            && self.flat.is_none()
+        {
             self.want_autostart = false;
             self.request_display_fetch(); // happens once the stream is up
-            self.connect(ctx);
+            // Same choice as the Connect button: the flat view for a Quest.
+            if self.selected_is_quest() {
+                self.connect_flat(ctx);
+            } else {
+                self.connect(ctx);
+            }
         }
         self.poll_connect();
         self.poll_displays();
         self.drive_display_fetch();
-        // The audio toggle applies to the flat stream live (no reconnect).
-        if let Some(f) = &self.flat {
-            f.set_audio_enabled(self.settings.audio);
-        }
+        // The audio toggle mutes the speakers live, for either view. Capture
+        // continues underneath, so recordings and the waveform keep their audio.
+        crate::audioplay::set_muted(!self.settings.audio);
         self.sync_texture(ctx);
         self.autosave();
     }
@@ -712,11 +778,24 @@ impl App {
 
                 ui.separator();
                 ui.label("Bitrate:");
-                ui.add(
-                    egui::DragValue::new(&mut self.settings.bitrate_mbps)
-                        .range(2..=80)
-                        .suffix(" Mbps"),
-                );
+                let mut auto = self.settings.bitrate_mbps == 0;
+                if ui
+                    .checkbox(&mut auto, "Auto")
+                    .on_hover_text("Pick the bitrate from the resolution and frame rate")
+                    .changed()
+                {
+                    self.settings.bitrate_mbps = if auto { 0 } else { 16 };
+                }
+                if auto {
+                    let mbps = self.active_bit_rate() as f32 / 1_000_000.0;
+                    ui.label(egui::RichText::new(format!("{mbps:.0} Mbps")).weak());
+                } else {
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.bitrate_mbps)
+                            .range(2..=80)
+                            .suffix(" Mbps"),
+                    );
+                }
 
                 ui.separator();
                 ui.label("FPS:");
@@ -742,7 +821,10 @@ impl App {
                     });
 
                 ui.separator();
-                ui.checkbox(&mut self.settings.audio, "🔊 Audio");
+                ui.checkbox(&mut self.settings.audio, "🔊 Audio")
+                    .on_hover_text("Play the headset's audio. Muting only silences the speakers; recordings still capture audio.");
+                ui.toggle_value(&mut self.show_wave, "〰 Wave")
+                    .on_hover_text("Show the live audio waveform");
             });
 
             ui.add_space(2.0);
@@ -775,6 +857,14 @@ impl App {
                             .clicked()
                     {
                         self.connect(&ctx);
+                    }
+                    if quest
+                        && ui
+                            .add_enabled(enabled, egui::Button::new("🎧 Audio only"))
+                            .on_hover_text("Play the headset's sound on this PC, without video (audio relay)")
+                            .clicked()
+                    {
+                        self.connect_flat_mode(&ctx, false);
                     }
                 } else {
                     if ui.button("■  Disconnect").clicked() {
@@ -824,11 +914,24 @@ impl App {
                         self.toggle_recording();
                     }
                 }
+                if ui
+                    .button("📂 Captures")
+                    .on_hover_text("Open the folder where screenshots and clips are saved")
+                    .clicked()
+                {
+                    if let Err(e) = open_capture_dir() {
+                        self.capture_msg = Some(format!("Couldn't open captures folder: {e}"));
+                    }
+                }
             });
 
             if let Some(msg) = &self.capture_msg {
                 ui.add_space(2.0);
                 ui.label(egui::RichText::new(msg).weak().small());
+            }
+            if self.show_wave && (self.stream.is_some() || self.flat.is_some()) {
+                ui.add_space(2.0);
+                draw_waveform(ui, !self.settings.audio);
             }
             ui.add_space(4.0);
         });
@@ -1049,6 +1152,88 @@ fn capture_dir() -> std::io::Result<PathBuf> {
     let dir = base.join("captures");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Auto bitrate (bit/s) for a stream whose longer side is `size` px at `fps`:
+/// ~0.1 bits per pixel per frame over a 16:9 frame, clamped to what the
+/// headset's encoder and Wi-Fi handle comfortably (4–50 Mbps).
+fn auto_bit_rate(size: u32, fps: u32) -> u32 {
+    let long = size.max(320) as f64;
+    let pixels = long * long * 9.0 / 16.0;
+    let bps = pixels * fps.max(1) as f64 * 0.1;
+    (bps as u32).clamp(4_000_000, 50_000_000) / 1_000_000 * 1_000_000
+}
+
+/// The live audio waveform: a peak envelope of the last few seconds, newest at
+/// the right. Greyed when the speakers are muted (it's still being captured).
+fn draw_waveform(ui: &mut egui::Ui, muted: bool) {
+    let peaks = crate::audioplay::scope_snapshot();
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, Color32::from_black_alpha(90));
+    let mid = rect.center().y;
+    painter.line_segment(
+        [pos2(rect.left(), mid), pos2(rect.right(), mid)],
+        egui::Stroke::new(1.0, Color32::from_white_alpha(20)),
+    );
+
+    let color = if muted {
+        Color32::from_gray(110)
+    } else {
+        Color32::from_rgb(0x4c, 0xd0, 0xff)
+    };
+    if peaks.is_empty() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "no audio",
+            egui::FontId::proportional(11.0),
+            Color32::from_gray(120),
+        );
+    } else {
+        // One column per pixel, each the min/max of the peaks it covers.
+        let cols = rect.width().max(1.0) as usize;
+        let half = rect.height() * 0.5 - 2.0;
+        let n = peaks.len();
+        for c in 0..cols {
+            let a = c * n / cols;
+            let b = ((c + 1) * n / cols).max(a + 1).min(n);
+            if a >= n {
+                break;
+            }
+            let (lo, hi) = peaks[a..b]
+                .iter()
+                .fold((0.0f32, 0.0f32), |(lo, hi), &(mn, mx)| (lo.min(mn), hi.max(mx)));
+            let x = rect.left() + c as f32 + 0.5;
+            let y0 = mid - hi.clamp(-1.0, 1.0) * half;
+            let y1 = (mid - lo.clamp(-1.0, 1.0) * half).max(y0 + 1.0);
+            painter.line_segment([pos2(x, y0), pos2(x, y1)], egui::Stroke::new(1.0, color));
+        }
+    }
+    if muted {
+        painter.text(
+            rect.right_top() + vec2(-6.0, 4.0),
+            egui::Align2::RIGHT_TOP,
+            "🔇 muted · still recording audio",
+            egui::FontId::proportional(10.0),
+            Color32::from_gray(150),
+        );
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// Open the captures folder in the system file manager.
+fn open_capture_dir() -> std::io::Result<()> {
+    let dir = capture_dir()?;
+    #[cfg(windows)]
+    let prog = "explorer";
+    #[cfg(target_os = "macos")]
+    let prog = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let prog = "xdg-open";
+    // explorer.exe returns a non-zero exit code even on success, so don't wait on it.
+    std::process::Command::new(prog).arg(&dir).spawn()?;
+    Ok(())
 }
 
 /// A timestamped path like `captures/clip_1718000000.mp4`.

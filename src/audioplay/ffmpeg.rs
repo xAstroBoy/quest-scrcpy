@@ -5,21 +5,13 @@
 //! in a 7-byte ADTS header (built from the ASC) and pipe it in; ffmpeg decodes
 //! and resamples to the output device's rate/channels, which we feed to cpal.
 
-use anyhow::{Result, anyhow, bail};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::collections::VecDeque;
+use super::output::Output;
+use anyhow::{Result, anyhow};
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::{Arc, Mutex};
-
-/// ~150 ms ceiling on queued audio (stereo @ 48 kHz) to bound A/V latency.
-const MAX_QUEUED_SAMPLES: usize = (48_000 * 2 * 150) / 1000;
 
 pub struct FfmpegPlayer {
-    shared: Arc<Mutex<VecDeque<f32>>>,
-    _stream: cpal::Stream,
-    out_rate: u32,
-    out_channels: u32,
+    output: Output,
     /// Live ffmpeg AAC decoder, (re)spawned on each CONFIG packet.
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -29,70 +21,7 @@ pub struct FfmpegPlayer {
 
 impl FfmpegPlayer {
     pub fn new() -> Result<Self> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| anyhow!("no default audio output device"))?;
-        let supported = device
-            .default_output_config()
-            .map_err(|e| anyhow!("default output config: {e}"))?;
-        let out_rate = supported.sample_rate();
-        let out_channels = supported.channels() as u32;
-        let sample_format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.config();
-
-        let shared: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let cb_buf = shared.clone();
-        let err_fn = |e| eprintln!("[audio] stream error: {e}");
-
-        let stream = match sample_format {
-            cpal::SampleFormat::F32 => device.build_output_stream(
-                config.clone(),
-                move |data: &mut [f32], _| fill(&cb_buf, data),
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I16 => device.build_output_stream(
-                config.clone(),
-                move |data: &mut [i16], _| {
-                    let mut tmp = vec![0f32; data.len()];
-                    fill(&cb_buf, &mut tmp);
-                    for (o, s) in data.iter_mut().zip(tmp) {
-                        *o = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::U16 => device.build_output_stream(
-                config.clone(),
-                move |data: &mut [u16], _| {
-                    let mut tmp = vec![0f32; data.len()];
-                    fill(&cb_buf, &mut tmp);
-                    for (o, s) in data.iter_mut().zip(tmp) {
-                        let v = (s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32;
-                        *o = v as u16;
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            other => bail!("unsupported output sample format: {other:?}"),
-        }
-        .map_err(|e| anyhow!("build output stream: {e}"))?;
-
-        stream.play().map_err(|e| anyhow!("stream.play: {e}"))?;
-        eprintln!("[audio] output {out_rate} Hz x{out_channels} ({sample_format:?}) via ffmpeg");
-
-        Ok(Self {
-            shared,
-            _stream: stream,
-            out_rate,
-            out_channels,
-            child: None,
-            stdin: None,
-            adts: None,
-        })
+        Ok(Self { output: Output::open()?, child: None, stdin: None, adts: None })
     }
 
     pub fn feed(&mut self, data: &[u8], is_config: bool) -> Result<()> {
@@ -129,8 +58,8 @@ impl FfmpegPlayer {
         let mut cmd = crate::ffmpeg::command().ok_or_else(|| anyhow!("ffmpeg not available"))?;
         cmd.args(["-f", "aac", "-i", "pipe:0"])
             .args(["-f", "f32le"])
-            .args(["-ar", &self.out_rate.to_string()])
-            .args(["-ac", &self.out_channels.to_string()])
+            .args(["-ar", &self.output.rate.to_string()])
+            .args(["-ac", &self.output.channels.to_string()])
             .arg("pipe:1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -141,7 +70,7 @@ impl FfmpegPlayer {
         crate::ffmpeg::drain_stderr(&mut child, "audio");
 
         // Reader thread: f32le PCM (already at device rate/channels) -> queue.
-        let shared = self.shared.clone();
+        let shared = self.output.buffer.clone();
         std::thread::Builder::new()
             .name("ffmpeg-audio-read".into())
             .spawn(move || {
@@ -157,12 +86,10 @@ impl FfmpegPlayer {
                                 continue;
                             }
                             let mut q = shared.lock().unwrap();
-                            if q.len() > MAX_QUEUED_SAMPLES {
-                                q.clear();
-                            }
                             for ch in acc[..usable].chunks_exact(4) {
-                                q.push_back(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                                q.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
                             }
+                            q.trim();
                             drop(q);
                             acc.drain(..usable);
                         }
@@ -184,12 +111,5 @@ impl Drop for FfmpegPlayer {
             let _ = c.kill();
             let _ = c.wait();
         }
-    }
-}
-
-fn fill(shared: &Arc<Mutex<VecDeque<f32>>>, data: &mut [f32]) {
-    let mut q = shared.lock().unwrap();
-    for d in data.iter_mut() {
-        *d = q.pop_front().unwrap_or(0.0);
     }
 }

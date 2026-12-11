@@ -43,10 +43,20 @@ impl H264Decoder {
     }
 
     pub fn decode(&mut self, au: &[u8]) -> Result<Vec<Frame>> {
+        self.decode_opt(au, true)
+    }
+
+    /// Like [`decode`](Self::decode), but with `want_frames` false the frames
+    /// are decoded (later ones depend on them) without being converted to RGBA
+    /// or returned. Used to catch up when newer video is already waiting.
+    pub fn decode_opt(&mut self, au: &[u8], want_frames: bool) -> Result<Vec<Frame>> {
         match self {
-            Self::Ffmpeg(d) => d.decode(au),
+            Self::Ffmpeg(d) => {
+                let frames = d.decode(au)?;
+                Ok(if want_frames { frames } else { Vec::new() })
+            }
             #[cfg(windows)]
-            Self::Mf(d) => d.decode(au),
+            Self::Mf(d) => d.decode(au, want_frames),
         }
     }
 }
