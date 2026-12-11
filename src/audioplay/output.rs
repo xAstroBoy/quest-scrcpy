@@ -206,16 +206,17 @@ impl Output {
     /// last for many seconds. Opening the same device directly activates it on
     /// this thread and isn't affected, at the cost of not following a later
     /// default-device change.
-    pub fn open() -> Result<Self> {
+    ///
+    /// `device_name` picks a named output device instead; if it's gone (say, an
+    /// uninstalled virtual cable) the default is used.
+    pub fn open(device_name: Option<&str>) -> Result<Self> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| anyhow!("no default audio output device"))?;
+        let device = super::resolve_output_device(device_name)?;
         let error = match Self::open_device(&device) {
             Ok(output) => return Ok(output),
             Err(e) => e,
         };
-        eprintln!("[audio] default device failed, opening it directly: {error:#}");
+        eprintln!("[audio] output device failed, opening it directly: {error:#}");
 
         let id = device.id().map_err(|e| anyhow!("default device id: {e}"))?;
         let direct = host

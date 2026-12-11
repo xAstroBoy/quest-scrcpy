@@ -58,11 +58,18 @@ pub struct Device {
 impl Device {
     /// A friendly label for dropdowns, e.g. `Quest_3 (USB)` or `Quest_3 (192.168.1.35:5555)`.
     pub fn label(&self) -> String {
+        self.label_masked(false)
+    }
+
+    /// Same as [`Self::label`], but replaces the identifying serial/IP with
+    /// `•••` when `mask` is set — for streamer mode.
+    pub fn label_masked(&self, mask: bool) -> String {
         let model = if self.model.is_empty() { "device" } else { &self.model };
+        let id: &str = if mask { "•••" } else { &self.serial };
         if self.usb {
-            format!("{model}  (USB · {})", self.serial)
+            format!("{model}  (USB · {id})")
         } else {
-            format!("{model}  ({})", self.serial)
+            format!("{model}  ({id})")
         }
     }
 }
@@ -201,7 +208,7 @@ impl Default for ServerOptions {
             display_id: 0,
             max_size: 0, // 0 = no downscale (full panel)
             video_bit_rate: 16_000_000,
-            max_fps: 0,
+            max_fps: 60,
             audio: false,
             audio_bit_rate: 128_000,
         }
@@ -225,6 +232,7 @@ impl ServerOptions {
             format!("max_size={}", self.max_size),
             format!("video_bit_rate={}", self.video_bit_rate),
             format!("max_fps={}", self.max_fps),
+            "video_codec_options=latency=0,priority=0".into(),
         ];
         if self.audio {
             // AAC so we can reuse the Media Foundation decode stack (no libopus build).

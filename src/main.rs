@@ -9,10 +9,13 @@ mod config;
 mod decoder;
 mod ffmpeg;
 mod flat;
+mod obsdetect;
 mod pacing;
 mod recorder;
 mod server;
+mod spout;
 mod stream;
+mod vcam;
 mod xrsp;
 
 use anyhow::{Result, anyhow};

@@ -1,6 +1,6 @@
 [package]
 name = "quest-scrcpy"
-version = "0.3.7"
+version = "0.4.2"
 edition = "2024"
 description = "Native Rust scrcpy client tuned for the Meta Quest 3 (one-eye live crop)."
 
@@ -13,6 +13,7 @@ crossbeam-channel = "0.5.15"
 eframe = { version = "0.34.3", features = ["wgpu"] }
 egui = "0.34.3"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+rayon = "1.10"
 
 # Media Foundation (decode/audio/record) is the Windows-only fallback backend;
 # the cross-platform path shells out to the ffmpeg CLI instead.
@@ -28,7 +29,15 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_System_Ole",
     "Win32_System_Variant",
+    "Win32_System_Diagnostics_ToolHelp",
 ] }
+# Spout2 (DX11 CPU-buffer sender) so OBS can pick up the live view as a source
+# via the Spout2 Plugin, no Window Capture needed.
+spout2-rs = { version = "0.1", default-features = false, features = ["dx"] }
+# Standard OS-level virtual camera, via the OBS Virtual Camera's own
+# shared-memory pipe, so the view shows up as a normal webcam in *any* app
+# (Zoom, Discord, browsers), not just OBS. AGPL-3.0 — see THIRD-PARTY-NOTICES.md.
+virtualcam = { version = "1.0", default-features = false, features = ["obs"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.20"

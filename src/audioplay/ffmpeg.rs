@@ -20,8 +20,9 @@ pub struct FfmpegPlayer {
 }
 
 impl FfmpegPlayer {
-    pub fn new() -> Result<Self> {
-        Ok(Self { output: Output::open()?, child: None, stdin: None, adts: None })
+    /// `device_name`: the output device to play through (`None` = default).
+    pub fn new(device_name: Option<&str>) -> Result<Self> {
+        Ok(Self { output: Output::open(device_name)?, child: None, stdin: None, adts: None })
     }
 
     pub fn feed(&mut self, data: &[u8], is_config: bool) -> Result<()> {

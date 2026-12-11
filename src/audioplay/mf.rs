@@ -28,10 +28,12 @@ pub struct MfPlayer {
 }
 
 impl MfPlayer {
-    pub fn new() -> Result<Self> {
+    /// `device_name`: the output device to play through (`None` = default).
+    pub fn new(device_name: Option<&str>) -> Result<Self> {
         // Same apartment as the decoder below, whichever thread we're created on.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Ok(Self { output: Output::open()?, decoder: None, resamp_pos: 0.0, prev: [0.0; 2] })
+        let output = Output::open(device_name)?;
+        Ok(Self { output, decoder: None, resamp_pos: 0.0, prev: [0.0; 2] })
     }
 
     pub fn feed(&mut self, data: &[u8], is_config: bool) -> Result<()> {
@@ -300,6 +302,6 @@ mod tests {
             let _ = unsafe { TrySubmitThreadpoolCallback(Some(leave_thread_in_sta), None, None) };
         }
         std::thread::sleep(Duration::from_millis(1500));
-        MfPlayer::new().expect("audio output should open despite the pool state");
+        MfPlayer::new(None).expect("audio output should open despite the pool state");
     }
 }

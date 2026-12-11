@@ -45,16 +45,19 @@ fn flat_log(msg: &str) {
     eprintln!("[flat] {msg}");
 }
 
+use rayon::prelude::*;
+
 /// RGBA (decoder output) -> BGRA (what [`ClipEncoder`] wants).
 fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; rgba.len()];
-    for (i, px) in rgba.chunks_exact(4).enumerate() {
-        let o = i * 4;
-        out[o] = px[2];
-        out[o + 1] = px[1];
-        out[o + 2] = px[0];
-        out[o + 3] = 255;
-    }
+    out.par_chunks_exact_mut(4)
+        .zip(rgba.par_chunks_exact(4))
+        .for_each(|(dst, src)| {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        });
     out
 }
 
@@ -200,11 +203,15 @@ struct PipeChannels {
 /// video share the pipe, so the reader must never wait on video decode: audio
 /// would starve with it. Video that decode can't keep up with is dropped (see
 /// [`LagGuard`](crate::pacing::LagGuard)) instead of queuing up as lag.
-fn spawn_pipe_reader<R: Read + Send + 'static>(mut pipe: R, fps: u32) -> Result<PipeChannels> {
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    mut pipe: R,
+    fps: u32,
+    audio_output_device: String,
+) -> Result<PipeChannels> {
     let (play_tx, play_rx) = unbounded::<Packet>();
     std::thread::Builder::new()
         .name("flat-audio".into())
-        .spawn(move || play_audio(play_rx))
+        .spawn(move || play_audio(play_rx, &audio_output_device))
         .context("spawn flat audio thread")?;
 
     // About half a second of video may wait for decode before we skip ahead.
@@ -247,7 +254,9 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(mut pipe: R, fps: u32) -> Result<
 }
 
 /// Plays the stream's audio packets until the pipe reader stops.
-fn play_audio(packets: Receiver<Packet>) {
+/// `device`: the speakers to play through (empty = system default).
+fn play_audio(packets: Receiver<Packet>, device: &str) {
+    let device = (!device.is_empty()).then_some(device);
     // Created lazily on the first audio packet (the agent sends config first).
     let mut audio: Option<crate::audioplay::AacPlayer> = None;
     // Has the current player been given the AAC config yet?
@@ -280,7 +289,7 @@ fn play_audio(packets: Receiver<Packet>) {
             if Instant::now() < retry_at {
                 continue;
             }
-            match crate::audioplay::AacPlayer::new() {
+            match crate::audioplay::AacPlayer::new(device) {
                 Ok(p) => {
                     flat_log(&format!("audio player created (after {init_failures} failed tries)"));
                     audio = Some(p);
@@ -331,9 +340,10 @@ pub fn run_flat_shot(
     // Headless one-shot: video only, no need to capture audio.
     let mut child = spawn_agent(serial, w, h, bitrate, fps, false, true)?;
     drain_stderr(&mut child);
-    let mut stdout = child.stdout.take().context("agent stdout missing")?;
+    let stdout = child.stdout.take().context("agent stdout missing")?;
+    let mut reader = std::io::BufReader::with_capacity(65536, stdout);
 
-    let (w, h) = read_dims(&mut stdout)?;
+    let (w, h) = read_dims(&mut reader)?;
     eprintln!("[flat] stream {w}x{h}, decoding for {seconds}s…");
     let mut dec = H264Decoder::new(w, h)?;
 
@@ -341,7 +351,7 @@ pub fn run_flat_shot(
     let mut last: Option<Frame> = None;
     let mut count = 0u64;
     while Instant::now() < deadline {
-        match read_packet(&mut stdout)? {
+        match read_packet(&mut reader)? {
             Some((0, au)) => {
                 for frame in dec.decode(&au)? {
                     last = Some(frame);
@@ -388,7 +398,14 @@ pub struct FlatHandle {
 }
 
 impl FlatHandle {
-    pub fn start(serial: String, config: FlatConfig, repaint: egui::Context) -> Self {
+    /// `audio_output_device` names the speakers to play through (empty =
+    /// system default). Mute is global and live: see `audioplay::set_muted`.
+    pub fn start(
+        serial: String,
+        config: FlatConfig,
+        audio_output_device: String,
+        repaint: egui::Context,
+    ) -> Self {
         // A square bounding box: the agent fits the real flat-view aspect in it.
         let FlatConfig { max_size: w, bitrate, fps, video } = config;
         let h = w;
@@ -420,8 +437,8 @@ impl FlatHandle {
                     while !stop.load(Ordering::Relaxed) {
                         let started = Instant::now();
                         let result = run_gui(
-                            &serial, w, h, bitrate, fps, video, &stop, &slot, &status,
-                            &child, &recording, &record_rx, &repaint,
+                            &serial, w, h, bitrate, fps, video, &audio_output_device,
+                            &stop, &slot, &status, &child, &recording, &record_rx, &repaint,
                         );
                         // Tear down this attempt's child before retrying.
                         recording.store(false, Ordering::Relaxed);
@@ -524,6 +541,7 @@ fn run_gui(
     bitrate: u32,
     fps: u32,
     video: bool,
+    audio_output_device: &str,
     stop: &Arc<AtomicBool>,
     slot: &Arc<Mutex<FrameSlot>>,
     status: &Arc<Mutex<Status>>,
@@ -541,19 +559,20 @@ fn run_gui(
     // toggle takes effect instantly instead of needing a reconnect.
     let mut child = spawn_agent(serial, w, h, bitrate, fps, true, video)?;
     drain_stderr(&mut child);
-    let mut stdout = child.stdout.take().context("agent stdout missing")?;
+    let stdout = child.stdout.take().context("agent stdout missing")?;
     *child_slot.lock().unwrap() = Some(child);
+    let mut reader = std::io::BufReader::with_capacity(65536, stdout);
 
-    let (w, h) = read_dims(&mut stdout)?;
+    let (w, h) = read_dims(&mut reader)?;
     flat_log(&format!(
         "stream started {w}x{h}; ffmpeg_for_playback={}",
         crate::ffmpeg::use_for_playback()
     ));
     let mut dec = H264Decoder::new(w, h)?;
-    *status.lock().unwrap() = Status::Streaming { width: w, height: h, fps: 0.0 };
+    *status.lock().unwrap() = Status::Streaming { width: w, height: h, fps: 0.0, decode_ms: 0.0 };
     repaint.request_repaint();
 
-    let pipe = spawn_pipe_reader(stdout, fps)?;
+    let pipe = spawn_pipe_reader(reader, fps, audio_output_device.to_string())?;
     // Recording: the flat frames are already what's on screen, so just re-encode
     // them (RGBA->BGRA) to MP4. Created on the first frame after a Start command.
     let mut clip: Option<ClipEncoder> = None;
@@ -658,7 +677,7 @@ fn run_gui(
                 let fps = frames_since as f32 / last_tick.elapsed().as_secs_f32();
                 frames_since = 0;
                 last_tick = Instant::now();
-                *status.lock().unwrap() = Status::Streaming { width: fw, height: fh, fps };
+                *status.lock().unwrap() = Status::Streaming { width: fw, height: fh, fps, decode_ms: 0.0 };
             }
         }
     }
