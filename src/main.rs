@@ -170,7 +170,7 @@ fn run_gui(args: MirrorArgs, autostart: bool) -> Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([720.0, 480.0])
-            .with_title("Quest scrcpy")
+            .with_title("Quest Streamer")
             .with_icon(load_icon()),
         ..Default::default()
     };

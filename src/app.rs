@@ -37,8 +37,41 @@ const QUESTPRO_K2: f32 = -0.04;
 const QUESTPRO_TILT: f32 = 0.0;
 
 /// One-click quality presets
+mod ui;
+
+/// Quality presets: (longer side px, fps, Mbps).
 const PRESET_LOWLAT: (u32, u32, u32) = (1440, 60, 12);
-const PRESET_HIQUAL: (u32, u32, u32) = (1920, 60, 20);
+const PRESET_BALANCED: (u32, u32, u32) = (1920, 60, 16);
+const PRESET_HIQUAL: (u32, u32, u32) = (1920, 72, 24);
+
+/// What a Quest session streams. Other Android devices always mirror (Panel).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// The flat (2D monitor) view from the on-device agent.
+    Flat,
+    /// The raw headset display over scrcpy.
+    Panel,
+    /// Sound only: the PC acts as the headset's speakers.
+    Audio,
+}
+
+impl Mode {
+    fn key(self) -> &'static str {
+        match self {
+            Mode::Flat => "flat",
+            Mode::Panel => "panel",
+            Mode::Audio => "audio",
+        }
+    }
+
+    fn from_key(s: &str) -> Self {
+        match s {
+            "panel" => Mode::Panel,
+            "audio" => Mode::Audio,
+            _ => Mode::Flat,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct Settings {
@@ -126,6 +159,13 @@ pub struct App {
     dirty_since: Option<Instant>,
 
     settings_open: bool,
+
+    /// The chosen Quest mode (applies on Connect, or right away when live).
+    mode: Mode,
+    /// The video is shown in its own OS window.
+    popped_out: bool,
+    /// The quality card shows the individual knobs.
+    custom_quality: bool,
 }
 
 /// Custom UI Widget: A modern Toggle Switch (replaces standard checkboxes)
@@ -288,11 +328,16 @@ impl App {
             streamer_forced: None,
             obs_detected: crate::obsdetect::is_running(),
             last_obs_check: Instant::now(),
-            persisted: cfg,
+            persisted: cfg.clone(),
             dirty_since: None,
             settings_open: false,
+            mode: Mode::from_key(&cfg.mode),
+            popped_out: false,
+            custom_quality: false,
         };
-        
+        app.custom_quality = ![PRESET_LOWLAT, PRESET_BALANCED, PRESET_HIQUAL]
+            .contains(&(app.settings.max_size, app.settings.max_fps, app.settings.bitrate_mbps));
+
         app.persisted = app.current_config();
         app.refresh_devices();
         if let Some(s) = startup.serial {
@@ -422,10 +467,35 @@ impl App {
         self.flat = None;
         self.texture = None;
         self.last_frame = None;
+        self.popped_out = false;
     }
 
-    fn connect_flat(&mut self, ctx: &egui::Context) {
-        self.connect_flat_mode(ctx, true);
+    /// The mode Connect uses: the chosen one for a Quest, the mirror otherwise.
+    fn effective_mode(&self) -> Mode {
+        if self.selected_is_quest() { self.mode } else { Mode::Panel }
+    }
+
+    /// The mode of the running session, if any.
+    fn active_mode(&self) -> Option<Mode> {
+        if let Some(f) = &self.flat {
+            Some(if f.config.video { Mode::Flat } else { Mode::Audio })
+        } else if self.stream.is_some() {
+            Some(Mode::Panel)
+        } else {
+            None
+        }
+    }
+
+    /// (Re)start a session in the effective mode.
+    fn start_session(&mut self, ctx: &egui::Context) {
+        match self.effective_mode() {
+            Mode::Flat => self.connect_flat_mode(ctx, true),
+            Mode::Audio => self.connect_flat_mode(ctx, false),
+            Mode::Panel => {
+                self.flat = None;
+                self.connect(ctx);
+            }
+        }
     }
 
     /// `video` false = audio only: the PC just plays the headset's sound.
@@ -511,6 +581,7 @@ impl App {
             audio: self.settings.audio,
             audio_output_device: self.settings.audio_output_device.clone(),
             remotes: self.remotes.clone(),
+            mode: self.mode.key().to_string(),
         }
     }
 
@@ -685,9 +756,22 @@ impl App {
         }
     }
 
-    /// Bitrate (bit/s) the stream is actually using, for the Auto label.
-    fn active_bit_rate(&self) -> u32 {
-        if self.flat.is_some() { self.flat_config().bitrate } else { self.video_bit_rate() }
+    /// What Auto bitrate (bit/s) works out to for the current knobs and mode,
+    /// for the "Auto (~N Mbps)" label.
+    fn auto_bitrate_estimate(&self) -> u32 {
+        let flat = match self.active_mode() {
+            Some(m) => m != Mode::Panel,
+            None => self.effective_mode() != Mode::Panel,
+        };
+        if flat {
+            let max_size = if self.settings.max_size >= 640 { self.settings.max_size } else { 1920 };
+            let fps = if self.settings.max_fps > 0 { self.settings.max_fps } else { 72 };
+            auto_bit_rate(max_size, fps)
+        } else {
+            let size = if self.settings.max_size == 0 { 2064 } else { self.settings.max_size };
+            let fps = if self.settings.max_fps > 0 { self.settings.max_fps } else { 72 };
+            auto_bit_rate(size, fps)
+        }
     }
 
     /// Pull the newest decoded frame into the GPU texture, if any.
@@ -785,12 +869,8 @@ impl eframe::App for App {
         {
             self.want_autostart = false;
             self.request_display_fetch(); // happens once the stream is up
-            // Same choice as the Connect button: the flat view for a Quest.
-            if self.selected_is_quest() {
-                self.connect_flat(ctx);
-            } else {
-                self.connect(ctx);
-            }
+            // Same choice as the Connect button: the saved mode for a Quest.
+            self.start_session(ctx);
         }
         self.poll_connect();
         self.poll_displays();
@@ -819,8 +899,10 @@ impl eframe::App for App {
             self.top_bar(ui);
             self.sidebar(ui);
         }
-        self.central_video(ui);
-        self.settings_modal(ui.ctx());
+        self.central(ui);
+        let ctx = ui.ctx().clone();
+        self.settings_modal(&ctx);
+        self.popout_window(&ctx);
     }
 }
 
@@ -831,7 +913,6 @@ mod icon {
     pub const STREAMER: &str = "\u{f144}";     // fa-circle-play
     pub const WIFI: &str = "\u{f1eb}";         // fa-wifi
     pub const BITRATE: &str = "\u{f080}";      // fa-chart-bar
-    pub const FPS: &str = "\u{f625}";          // fa-gauge-high
     pub const AUDIO: &str = "\u{f028}";        // fa-volume-high
     pub const BOLT: &str = "\u{e0b7}";         // fa-bolt-lightning
     pub const GEM: &str = "\u{f3a5}";          // fa-gem
@@ -844,6 +925,11 @@ mod icon {
     pub const STOP: &str = "\u{f04d}";         // fa-stop
     pub const XMARK: &str = "\u{f00d}";        // fa-xmark
     pub const COMPRESS: &str = "\u{f066}";     // fa-compress
+    pub const HEADPHONES: &str = "\u{f025}";   // fa-headphones
+    pub const SLIDERS: &str = "\u{f1de}";      // fa-sliders
+    pub const FOLDER: &str = "\u{f07c}";       // fa-folder-open
+    pub const POP_OUT: &str = "\u{f35d}";      // fa-up-right-from-square
+    pub const MUTE: &str = "\u{f6a9}";         // fa-volume-xmark
 }
 
 fn status_dot(ui: &mut egui::Ui, color: Color32) {
@@ -871,674 +957,7 @@ fn custom_combobox(id_salt: impl std::hash::Hash) -> egui::ComboBox {
     egui::ComboBox::from_id_salt(id_salt).icon(combo_chevron_icon)
 }
 
-fn col_header(ui: &mut egui::Ui, icon_char: &str, text: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            egui::RichText::new(icon_char)
-                .size(10.5)
-                .color(Color32::from_rgb(0x8b, 0x8a, 0x96)),
-        );
-        ui.label(
-            egui::RichText::new(text)
-                .size(10.5)
-                .strong()
-                .color(Color32::from_rgb(0x8b, 0x8a, 0x96)),
-        );
-    });
-}
-
-fn preset_button(ui: &mut egui::Ui, size: [f32; 2], is_active: bool, icon_char: &str, text: &str) -> egui::Response {
-    let (bg, border, text_color) = if is_active {
-        (
-            Color32::from_rgb(0x1c, 0x5e, 0x89), // Ocean Blue from reference
-            Color32::from_rgb(0x38, 0xbd, 0xf8), // Cyan border
-            Color32::WHITE,
-        )
-    } else {
-        (
-            Color32::from_rgb(0x1e, 0x1d, 0x29),
-            Color32::from_rgb(0x31, 0x2f, 0x40),
-            Color32::from_rgb(0xe2, 0xe8, 0xf0),
-        )
-    };
-
-    let rich = egui::RichText::new(format!("{icon_char}  {text}"))
-        .size(12.5)
-        .strong()
-        .color(text_color);
-
-    let btn = egui::Button::new(rich)
-        .fill(bg)
-        .stroke(egui::Stroke::new(1.0f32, border))
-        .corner_radius(egui::CornerRadius::same(6))
-        .truncate();
-
-    ui.add_sized(size, btn)
-}
-
 impl App {
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let frame = egui::Frame::default()
-            .fill(Color32::from_rgb(0x0f, 0x0e, 0x13)) // bg-header
-            .inner_margin(egui::Margin::symmetric(20, 14))
-            .stroke(egui::Stroke::new(1.0f32, Color32::from_rgb(0x31, 0x2f, 0x40)));
-
-        egui::Panel::top("header")
-            .frame(frame)
-            .exact_size(60.0)
-            .show_inside(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    // Left: Logo & Title
-                    ui.label(
-                        egui::RichText::new("🥽")
-                            .size(22.0)
-                            .color(Color32::from_rgb(0xe2, 0xe8, 0xf0)),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new("QUEST STREAMER")
-                            .strong()
-                            .size(13.0)
-                            .color(Color32::from_rgb(0xe2, 0xe8, 0xf0)),
-                    );
-
-                    // Right side: Status & Settings Gear
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let gear_color = if self.settings_open {
-                            Color32::from_rgb(0xe2, 0xe8, 0xf0)
-                        } else {
-                            Color32::from_rgb(0x8b, 0x8a, 0x96)
-                        };
-                        let gear_btn = egui::Button::new(
-                            egui::RichText::new(icon::GEAR).size(16.0).color(gear_color)
-                        ).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE);
-
-                        if ui.add(gear_btn).on_hover_text("Configurações Avançadas").clicked() {
-                            self.settings_open = !self.settings_open;
-                        }
-
-                        ui.add_space(8.0);
-
-                        let is_fullscreen =
-                            ui.ctx().input(|i| i.viewport().fullscreen).unwrap_or(false);
-                        let (fs_icon, fs_hover) = if is_fullscreen {
-                            (icon::COMPRESS, "Sair da tela cheia (F11)")
-                        } else {
-                            (icon::EXPAND, "Tela cheia (F11)")
-                        };
-                        let fs_btn = egui::Button::new(
-                            egui::RichText::new(fs_icon)
-                                .size(16.0)
-                                .color(Color32::from_rgb(0x8b, 0x8a, 0x96)),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(egui::Stroke::NONE);
-                        if ui.add(fs_btn).on_hover_text(fs_hover).clicked() {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fullscreen));
-                        }
-
-                        ui.add_space(20.0);
-                        self.status_header_badge(ui);
-                    });
-                });
-            });
-    }
-
-    fn status_header_badge(&self, ui: &mut egui::Ui) {
-        let status = if let Some(f) = &self.flat {
-            f.status()
-        } else if let Some(s) = &self.stream {
-            s.status()
-        } else {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                status_dot(ui, Color32::from_rgb(0xef, 0x44, 0x44));
-                ui.label(egui::RichText::new("Desconectado").size(13.0).color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
-            });
-            return;
-        };
-
-        match status {
-            Status::Connecting => {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.spinner();
-                    ui.label(egui::RichText::new("Conectando…").size(13.0).color(Color32::from_rgb(0x8b, 0x5c, 0xf6)));
-                });
-            }
-            Status::Streaming { width, height, fps, decode_ms } => {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    status_dot(ui, Color32::from_rgb(0x22, 0xc5, 0x5e));
-                    let label = if decode_ms > 0.1 {
-                        format!("{width}×{height}  ·  {fps:.0} fps  ·  {decode_ms:.1} ms")
-                    } else {
-                        format!("{width}×{height}  ·  {fps:.0} fps")
-                    };
-                    ui.label(egui::RichText::new(label).size(13.0).color(Color32::from_rgb(0xe2, 0xe8, 0xf0)));
-                });
-            }
-            Status::Error(e) => {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.colored_label(Color32::from_rgb(0xef, 0x44, 0x44), "⚠️");
-                    ui.label(egui::RichText::new(e).size(13.0).color(Color32::from_rgb(0xef, 0x44, 0x44)));
-                });
-            }
-            Status::Stopped => {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    status_dot(ui, Color32::from_rgb(0x8b, 0x8a, 0x96));
-                    ui.label(egui::RichText::new("Parado").size(13.0).color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
-                });
-            }
-        }
-    }
-
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        let stroke_w = 1.0f32;
-        let margin_x = 20.0f32;
-        let sidebar_w = 300.0f32;
-        let inner_w = sidebar_w - margin_x * 2.0 - stroke_w * 2.0; // 258.0
-
-        let frame = egui::Frame::default()
-            .fill(Color32::from_rgb(0x1a, 0x19, 0x22))
-            .inner_margin(egui::Margin::symmetric(margin_x as i8, 24))
-            .stroke(egui::Stroke::new(stroke_w, Color32::from_rgb(0x31, 0x2f, 0x40)));
-
-        egui::Panel::left("sidebar")
-            .frame(frame)
-            .resizable(false)
-            .exact_size(sidebar_w)
-            .show_inside(ui, |ui| {
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.set_max_width(inner_w);
-                        self.sidebar_content(ui, inner_w);
-                    });
-            });
-    }
-
-    fn section_header(&self, ui: &mut egui::Ui, icon_char: &str, text: &str) {
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            if !icon_char.is_empty() {
-                ui.label(
-                    egui::RichText::new(icon_char)
-                        .size(11.0)
-                        .color(Color32::from_rgb(0x8b, 0x8a, 0x96)),
-                );
-            }
-            ui.label(
-                egui::RichText::new(text)
-                    .size(11.0)
-                    .strong()
-                    .color(Color32::from_rgb(0x8b, 0x8a, 0x96)),
-            );
-        });
-        ui.add_space(4.0);
-    }
-
-    fn sidebar_content(&mut self, ui: &mut egui::Ui, inner_w: f32) {
-        let ctx = ui.ctx().clone();
-        let spacing_x = ui.spacing().item_spacing.x;
-        let half_w = ((inner_w - spacing_x) * 0.5).max(40.0);
-
-        // 1. Dispositivo
-        self.section_header(ui, icon::VR_HEADSET, "DISPOSITIVO");
-        let dev_label = self
-            .selected_serial
-            .as_ref()
-            .and_then(|s| self.devices.iter().find(|d| &d.serial == s))
-            .map(|d| d.label_masked(self.streamer_active()))
-            .unwrap_or_else(|| "No device".into());
-
-        let mut changed_device = false;
-        let btn_size = 32.0;
-        let combo_w = (inner_w - btn_size - spacing_x).max(60.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(vec2(combo_w, btn_size), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_max_width(combo_w);
-                let _r = custom_combobox("device")
-                    .selected_text(egui::RichText::new(&dev_label).size(13.0))
-                    .truncate()
-                    .width(combo_w)
-                    .show_ui(ui, |ui| {
-                        let mask = self.streamer_active();
-                        for d in self.devices.iter().filter(|d| d.state == "device") {
-                            if ui.selectable_label(
-                                    self.selected_serial.as_deref() == Some(&d.serial),
-                                    d.label_masked(mask),
-                                ).clicked()
-                            {
-                                self.selected_serial = Some(d.serial.clone());
-                                changed_device = true;
-                            }
-                        }
-                    });
-            });
-
-            let b = ui.add_sized([btn_size, btn_size], egui::Button::new(icon::REFRESH)).on_hover_text("Atualizar Lista");
-            if b.clicked() {
-                self.refresh_devices();
-            }
-        });
-        if changed_device { self.request_display_fetch(); }
-
-        // 2. Display & Max Size
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(vec2(half_w, 48.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_max_width(half_w);
-                col_header(ui, icon::DISPLAY, "DISPLAY");
-                let disp_label = self.displays.iter().find(|d| d.id == self.settings.display_id)
-                    .map(|d| format!("{} × {}", d.width, d.height))
-                    .unwrap_or_else(|| format!("Disp {}", self.settings.display_id));
-                custom_combobox("display")
-                    .selected_text(egui::RichText::new(disp_label).size(12.0))
-                    .truncate()
-                    .width(half_w)
-                    .show_ui(ui, |ui| {
-                        if self.displays.is_empty() { ui.label("(querying…)"); }
-                        for d in &self.displays {
-                            ui.selectable_value(&mut self.settings.display_id, d.id, format!("{} × {}", d.width, d.height));
-                        }
-                    });
-            });
-            ui.allocate_ui_with_layout(vec2(half_w, 48.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_max_width(half_w);
-                col_header(ui, icon::EXPAND, "MAX SIZE");
-                let size_label = if self.settings.max_size == 0 { "Full".to_string() } else { format!("{}px", self.settings.max_size) };
-                custom_combobox("maxsize")
-                    .selected_text(egui::RichText::new(size_label).size(12.0))
-                    .truncate()
-                    .width(half_w)
-                    .show_ui(ui, |ui| {
-                        for (val, txt) in [(0u32, "Full panel"), (1280, "1280px"), (1440, "1440px"), (1600, "1600px"), (1920, "1920px"), (2560, "2560px"), (3840, "3840px")] {
-                            ui.selectable_value(&mut self.settings.max_size, val, txt);
-                        }
-                    });
-            });
-        });
-
-        // 3. Streamer
-        self.section_header(ui, icon::STREAMER, "STREAMER");
-        let streamer_label = match self.streamer_forced {
-            Some(true) => "On",
-            Some(false) => "Off",
-            None => "Auto",
-        };
-        custom_combobox("streamer")
-            .selected_text(egui::RichText::new(streamer_label).size(13.0))
-            .truncate()
-            .width(inner_w)
-            .show_ui(ui, |ui| {
-                let auto_txt = if self.obs_detected { "Auto (OBS detectado)" } else { "Auto (baseado no OBS)" };
-                ui.selectable_value(&mut self.streamer_forced, None, auto_txt);
-                ui.selectable_value(&mut self.streamer_forced, Some(true), "On (Ocultar serials/IPs)");
-                ui.selectable_value(&mut self.streamer_forced, Some(false), "Off (Mostrar serials/IPs)");
-            });
-
-        if self.stream.is_some() || self.flat.is_some() {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let spout_label = if self.spout_enabled { "OBS (Spout): on" } else { "OBS (Spout)" };
-                if ui.add_sized([half_w, 32.0], egui::Button::selectable(self.spout_enabled, spout_label).truncate()).clicked() {
-                    self.spout_enabled = !self.spout_enabled;
-                    if !self.spout_enabled { self.spout = None; }
-                    self.spout_error = None;
-                }
-                let vcam_label = if self.vcam_enabled { "VCam: on" } else { "VCam" };
-                if ui.add_sized([half_w, 32.0], egui::Button::selectable(self.vcam_enabled, vcam_label).truncate()).clicked() {
-                    self.vcam_enabled = !self.vcam_enabled;
-                    if !self.vcam_enabled { self.vcam = None; }
-                    self.vcam_error = None;
-                }
-            });
-        }
-
-        // 4. Rede
-        self.section_header(ui, icon::WIFI, "REDE (WI-FI)");
-        ui.horizontal(|ui| {
-            let input_btn_w = 32.0;
-            let input_w = (inner_w - input_btn_w - spacing_x).max(60.0);
-            let resp = ui.add_sized(
-                [input_w, 32.0],
-                egui::TextEdit::singleline(&mut self.remote_input).hint_text("192.168.1.x[:5555]"),
-            );
-            let entered = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let b = ui.add_sized([input_btn_w, 32.0], egui::Button::new(icon::LINK));
-            if (b.clicked() || entered) && !self.remote_input.trim().is_empty() {
-                let addr = self.remote_input.trim().to_string();
-                self.remote_input.clear();
-                self.start_remote_connect(addr, ctx.clone());
-            }
-        });
-        
-        if self.connecting {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(egui::RichText::new("Conectando…").size(12.0).color(Color32::from_rgb(0x8b, 0x5c, 0xf6)));
-            });
-        }
-
-        if !self.remotes.is_empty() {
-            ui.add_space(4.0);
-            if self.remotes.len() > 1 {
-                if ui.add_sized([inner_w, 28.0], egui::Button::new(format!("{} Connect all", icon::LINK))).clicked() {
-                    self.start_connect_all(ctx.clone());
-                }
-                ui.add_space(2.0);
-            }
-            let mask = self.streamer_active();
-            let mut connect_one = None;
-            let mut forget = None;
-            let del_btn_w = 32.0;
-            let rem_btn_w = (inner_w - del_btn_w - spacing_x).max(60.0);
-            for r in self.remotes.clone() {
-                let shown = if mask { "•••".to_string() } else { r.clone() };
-                ui.horizontal(|ui| {
-                    let b1 = ui.add_sized([rem_btn_w, 28.0], egui::Button::new(format!("{} {shown}", icon::LINK)).truncate());
-                    if b1.clicked() {
-                        connect_one = Some(r.clone());
-                    }
-                    let b2 = ui.add_sized([del_btn_w, 28.0], egui::Button::new(icon::XMARK));
-                    if b2.clicked() { forget = Some(r.clone()); }
-                });
-            }
-            if let Some(r) = connect_one { self.start_remote_connect(r, ctx.clone()); }
-            if let Some(r) = forget {
-                adb::disconnect(&r);
-                self.remotes.retain(|x| x != &r);
-            }
-        }
-
-        // 5. Performance (Bitrate & FPS)
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(vec2(half_w, 48.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_max_width(half_w);
-                col_header(ui, icon::BITRATE, "BITRATE");
-                let bitrate_label = format!("{} Mbps", self.settings.bitrate_mbps);
-                custom_combobox("bitrate")
-                    .selected_text(egui::RichText::new(bitrate_label).size(12.0))
-                    .truncate()
-                    .width(half_w)
-                    .show_ui(ui, |ui| {
-                        for val in [8u32, 12, 16, 20, 24, 30, 40, 50, 60, 80] {
-                            ui.selectable_value(&mut self.settings.bitrate_mbps, val, format!("{val} Mbps"));
-                        }
-                    });
-            });
-            ui.allocate_ui_with_layout(vec2(half_w, 48.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_max_width(half_w);
-                col_header(ui, icon::FPS, "FPS");
-                let fps_label = if self.settings.max_fps == 0 { "Max".to_string() } else { self.settings.max_fps.to_string() };
-                custom_combobox("fps")
-                    .selected_text(egui::RichText::new(fps_label).size(12.0))
-                    .truncate()
-                    .width(half_w)
-                    .show_ui(ui, |ui| {
-                        for (val, txt) in [(0u32, "Max"), (30, "30"), (60, "60"), (72, "72"), (90, "90"), (120, "120")] {
-                            ui.selectable_value(&mut self.settings.max_fps, val, txt);
-                        }
-                    });
-            });
-        });
-
-        // 6. Áudio
-        ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            ui.label(egui::RichText::new(icon::AUDIO).size(11.0).color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
-            ui.label(egui::RichText::new("ÁUDIO").size(11.0).strong().color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                toggle_switch(ui, &mut self.settings.audio);
-            });
-        });
-
-        // Output device: route the Quest's audio elsewhere (e.g. away from
-        // your headphones) — Discord's "share sound" / OBS's Application
-        // Audio Capture are process-based and still hear it either way.
-        ui.add_space(6.0);
-        let device_label = if self.settings.audio_output_device.is_empty() {
-            "Padrão do sistema".to_string()
-        } else {
-            self.settings.audio_output_device.clone()
-        };
-        custom_combobox("audio_output_device")
-            .selected_text(egui::RichText::new(device_label).size(12.0))
-            .truncate()
-            .width(inner_w)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut self.settings.audio_output_device,
-                    String::new(),
-                    "Padrão do sistema",
-                );
-                for name in crate::audioplay::output_device_names() {
-                    ui.selectable_value(&mut self.settings.audio_output_device, name.clone(), name);
-                }
-            })
-            .response
-            .on_hover_text(
-                "Pra que o Discord/OBS continuem ouvindo o áudio do Quest mesmo sem \
-                 ele sair no seu fone: escolha aqui uma saída que você não está \
-                 ouvindo (ex: a saída HDMI de um monitor sem caixa de som). Precisa \
-                 reconectar pra aplicar.",
-            );
-
-        // 7. Quality Presets
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new("QUALITY PRESET").size(11.0).strong().color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
-        ui.add_space(6.0);
-        
-        ui.horizontal(|ui| {
-            let (ll_size, ll_fps, ll_mbps) = PRESET_LOWLAT;
-            let is_lowlat = self.settings.max_size == ll_size && self.settings.max_fps == ll_fps && self.settings.bitrate_mbps == ll_mbps;
-            let (hq_size, hq_fps, hq_mbps) = PRESET_HIQUAL;
-            let is_hiqual = self.settings.max_size == hq_size && self.settings.max_fps == hq_fps && self.settings.bitrate_mbps == hq_mbps;
-
-            if preset_button(ui, [half_w, 32.0], is_lowlat, icon::BOLT, "Low-Latency").clicked() {
-                self.apply_quality_preset(ll_size, ll_fps, ll_mbps);
-            }
-            if preset_button(ui, [half_w, 32.0], is_hiqual, icon::GEM, "High-Quality").clicked() {
-                self.apply_quality_preset(hq_size, hq_fps, hq_mbps);
-            }
-        });
-
-        // 8. Botões de Ação Principais
-        ui.add_space(18.0);
-
-        let streaming = self.stream.is_some() || self.flat.is_some();
-
-        if !streaming {
-            let enabled = self.selected_serial.is_some();
-            let quest = self.selected_is_quest();
-
-            let connect_btn = egui::Button::new(
-                egui::RichText::new(format!("{}  Connect", icon::PLAY))
-                    .strong()
-                    .size(13.5)
-                    .color(Color32::WHITE),
-            )
-            .fill(Color32::from_rgb(0x8b, 0x5c, 0xf6))
-            .corner_radius(egui::CornerRadius::same(8));
-
-            if ui.add_sized([inner_w, 42.0], connect_btn).clicked() && enabled {
-                if quest { self.connect_flat(&ctx); } else { self.connect(&ctx); }
-            }
-
-            if quest {
-                ui.add_space(8.0);
-                let panel_btn = egui::Button::new(
-                    egui::RichText::new(format!("{}  Panel view", icon::PLAY))
-                        .size(13.0)
-                        .strong()
-                        .color(Color32::from_rgb(0xe2, 0xe8, 0xf0)),
-                )
-                .fill(Color32::from_rgb(0x20, 0x1f, 0x2b))
-                .stroke(egui::Stroke::new(1.0f32, Color32::from_rgb(0x31, 0x2f, 0x40)))
-                .corner_radius(egui::CornerRadius::same(8));
-
-                if ui.add_sized([inner_w, 38.0], panel_btn).clicked() && enabled {
-                    self.connect(&ctx);
-                }
-            }
-        } else {
-            let disconnect_btn = egui::Button::new(
-                egui::RichText::new(format!("{}  Disconnect", icon::STOP))
-                    .strong()
-                    .size(13.5)
-                    .color(Color32::WHITE),
-            )
-            .fill(Color32::from_rgb(0xdc, 0x26, 0x26))
-            .corner_radius(egui::CornerRadius::same(8));
-
-            if ui.add_sized([inner_w, 42.0], disconnect_btn).clicked() {
-                self.disconnect();
-            }
-
-            if !self.active_config_matches() {
-                ui.add_space(8.0);
-                let apply_btn = egui::Button::new(
-                    egui::RichText::new(format!("{}  Apply settings", icon::REFRESH))
-                        .size(13.0)
-                        .color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgb(0x3b, 0x82, 0xf6))
-                .corner_radius(egui::CornerRadius::same(8));
-
-                if ui.add_sized([inner_w, 36.0], apply_btn).clicked() {
-                    if self.flat.is_some() { self.connect_flat(&ctx); } else { self.connect(&ctx); }
-                }
-            }
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let can_shoot = self.texture.is_some();
-                if ui.add_sized([(inner_w - 8.0) * 0.5, 36.0], egui::Button::new(format!("{}  Screenshot", icon::CAMERA))).clicked() && can_shoot {
-                    self.take_screenshot();
-                }
-
-                let recording = self.stream.as_ref().map(|s| s.is_recording()).unwrap_or(false)
-                    || self.flat.as_ref().map(|f| f.is_recording()).unwrap_or(false);
-                let (label, color) = if recording { (format!("{}  Stop", icon::STOP), Color32::from_rgb(0xff, 0x6b, 0x6b)) } else { (format!("{}  Record", icon::VIDEO), Color32::from_rgb(0xff, 0xc4, 0x4c)) };
-                if ui.add_sized([(inner_w - 8.0) * 0.5, 36.0], egui::Button::new(egui::RichText::new(label).color(color))).clicked() {
-                    self.toggle_recording();
-                }
-            });
-        }
-        
-        if let Some(msg) = &self.capture_msg {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(msg).size(12.0).color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
-        }
-    }
-
-    fn central_video(&mut self, ui: &mut egui::Ui) {
-        let frame = egui::Frame::default()
-            .fill(Color32::from_rgb(0x14, 0x13, 0x1a))
-            .inner_margin(egui::Margin::ZERO);
-        egui::CentralPanel::default().frame(frame).show_inside(ui, |ui| {
-            let Some(texture) = self.texture.clone() else {
-                let area = ui.available_rect_before_wrap();
-                let painter = ui.painter_at(area);
-                painter.rect_filled(area, 0.0, Color32::from_rgb(0x14, 0x13, 0x1a));
-
-            ui.vertical_centered(|ui| {
-                let avail_h = ui.available_height();
-                let content_h = 320.0;
-                if avail_h > content_h { ui.add_space((avail_h - content_h) * 0.4); }
-
-                let (headset_rect, _) = ui.allocate_exact_size(vec2(200.0, 110.0), Sense::hover());
-                draw_headset_graphic(&ui.painter(), headset_rect.center());
-                ui.add_space(28.0);
-
-                let msg = if self.stream.is_some() || self.flat.is_some() {
-                    "Aguardando primeiro frame…"
-                } else {
-                    "Pick your Quest and hit Connect."
-                };
-                ui.label(egui::RichText::new(msg).size(22.0).strong().color(Color32::from_rgb(0xe2, 0xe8, 0xf0)));
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Aguardando seleção de dispositivo para iniciar o stream.").size(14.0).color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
-                ui.add_space(24.0);
-
-                let streaming = self.stream.is_some() || self.flat.is_some();
-                let enabled = self.selected_serial.is_some() && !streaming;
-                let quest = self.selected_is_quest();
-                
-                let btn = egui::Button::new(
-                    egui::RichText::new(format!("{}  Connect", icon::PLAY))
-                        .strong()
-                        .size(14.0)
-                        .color(Color32::WHITE),
-                ).fill(Color32::from_rgb(0x8b, 0x5c, 0xf6)).corner_radius(egui::CornerRadius::same(6));
-
-                if ui.add_sized([160.0, 44.0], btn).clicked() && enabled {
-                    let ctx = ui.ctx().clone();
-                    if quest { self.connect_flat(&ctx); } else { self.connect(&ctx); }
-                }
-            });
-            return;
-        };
-
-        let area = ui.available_rect_before_wrap();
-        let response = ui.allocate_rect(area, Sense::click_and_drag());
-        let painter = ui.painter_at(area);
-
-        let tex_w = self.tex_size[0] as f32;
-        let tex_h = self.tex_size[1] as f32;
-        let crop_w_px = self.uv.width() * tex_w;
-        let crop_h_px = self.uv.height() * tex_h;
-        let crop_aspect = (crop_w_px / crop_h_px).max(1e-3);
-        let area_aspect = area.width() / area.height().max(1.0);
-
-        let draw_size = if area_aspect > crop_aspect {
-            vec2(area.height() * crop_aspect, area.height())
-        } else {
-            vec2(area.width(), area.width() / crop_aspect)
-        };
-        let draw_rect = Rect::from_center_size(area.center(), draw_size);
-
-        painter.rect_filled(area, 0.0, Color32::from_rgb(0x14, 0x13, 0x1a));
-        if self.lens_correct || self.rotation_deg.abs() > 0.01 {
-            let (k1, k2) = if self.lens_correct { (self.lens_k1, self.lens_k2) } else { (0.0, 0.0) };
-            draw_warped(&painter, texture.id(), draw_rect, self.uv, k1, k2, self.rotation_deg);
-        } else {
-            painter.image(texture.id(), draw_rect, self.uv, Color32::WHITE);
-        }
-
-        if response.dragged() {
-            let d = response.drag_delta();
-            let uv_dx = -d.x / draw_size.x * self.uv.width();
-            let uv_dy = -d.y / draw_size.y * self.uv.height();
-            self.uv = clamp_uv(self.uv.translate(vec2(uv_dx, uv_dy)));
-        }
-
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.1 {
-                if let Some(pos) = response.hover_pos() {
-                    let factor = (1.0 - scroll * 0.0015).clamp(0.5, 1.5);
-                    let cursor_uv = screen_to_uv(pos, draw_rect, self.uv);
-                    self.uv = clamp_uv(scale_about(self.uv, cursor_uv, factor));
-                }
-            }
-        }
-        });
-    }
-
     fn settings_modal(&mut self, ctx: &egui::Context) {
         if !self.settings_open { return; }
         
@@ -1565,7 +984,7 @@ impl App {
             .stroke(egui::Stroke::new(1.0f32, Color32::from_rgb(0x31, 0x2f, 0x40)))
             .inner_margin(egui::Margin::same(24));
 
-        egui::Window::new("Advanced Panel View Settings")
+        egui::Window::new("Settings")
             .title_bar(false) // Custom title bar for flat look
             .frame(frame)
             .collapsible(false)
@@ -1577,7 +996,7 @@ impl App {
                 // Custom Header
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("{}  Advanced Panel View Settings", icon::GEAR))
+                        egui::RichText::new(format!("{}  Settings", icon::GEAR))
                             .size(16.0)
                             .strong()
                             .color(Color32::from_rgb(0xe2, 0xe8, 0xf0)),
@@ -1591,7 +1010,7 @@ impl App {
                         .fill(Color32::TRANSPARENT)
                         .stroke(egui::Stroke::NONE);
 
-                        if ui.add(close_btn).on_hover_text("Fechar (Esc)").clicked() {
+                        if ui.add(close_btn).on_hover_text("Close (Esc)").clicked() {
                             close_requested = true;
                         }
                     });
@@ -1601,8 +1020,48 @@ impl App {
                 ui.separator();
                 ui.add_space(16.0);
 
-                // Section 1: Presets
-                ui.label(egui::RichText::new("LENS CALIBRATION PRESETS").size(11.0).strong().color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
+                // Section 1: general
+                let muted = Color32::from_rgb(0x8b, 0x8a, 0x96);
+                let text = Color32::from_rgb(0xe2, 0xe8, 0xf0);
+                ui.label(egui::RichText::new("GENERAL").size(11.0).strong().color(muted));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Reconnect automatically when the stream drops").color(text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if toggle_switch(ui, &mut self.auto_reconnect).changed() {
+                            self.sync_auto_reconnect();
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Show the live audio waveform in the sidebar").color(text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        toggle_switch(ui, &mut self.show_wave);
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Streamer mode (hide serials and IP addresses)").color(text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = match self.streamer_forced {
+                            Some(true) => "On",
+                            Some(false) => "Off",
+                            None if self.obs_detected => "Auto (OBS running)",
+                            None => "Auto",
+                        };
+                        custom_combobox("streamer").selected_text(label).width(170.0).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.streamer_forced, None, "Auto: on while OBS runs");
+                            ui.selectable_value(&mut self.streamer_forced, Some(true), "On");
+                            ui.selectable_value(&mut self.streamer_forced, Some(false), "Off");
+                        });
+                    });
+                });
+
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(16.0);
+
+                // Section 2: panel view lens presets
+                ui.label(egui::RichText::new("PANEL VIEW: LENS PRESETS").size(11.0).strong().color(muted));
                 ui.add_space(6.0);
                 let avail_w = ui.available_width();
                 let btn_w = (avail_w - 3.0 * 8.0) * 0.25;
@@ -1619,7 +1078,7 @@ impl App {
                 ui.add_space(16.0);
 
                 // Section 2: Crop
-                ui.label(egui::RichText::new("CROP (CORTE DA LENTE)").size(11.0).strong().color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
+                ui.label(egui::RichText::new("PANEL VIEW: CROP").size(11.0).strong().color(muted));
                 ui.add_space(6.0);
 
                 let is_left = (self.uv.min.x - 0.0).abs() < 1e-3 && (self.uv.max.x - 0.5).abs() < 1e-3;
@@ -1692,37 +1151,21 @@ impl App {
                     }
 
                     cols[1].add_space(8.0);
-                    cols[1].label(egui::RichText::new("🖱 Drag to pan, scroll to zoom no painel principal").size(11.0).color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
-                });
-
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(12.0);
-
-                // Section 4: Opções Gerais
-                ui.label(egui::RichText::new("OPÇÕES GERAIS").size(11.0).strong().color(Color32::from_rgb(0x8b, 0x8a, 0x96)));
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Auto-reconnect (reconectar automaticamente)").color(Color32::from_rgb(0xe2, 0xe8, 0xf0)));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if toggle_switch(ui, &mut self.auto_reconnect).changed() {
-                            self.sync_auto_reconnect();
-                        }
-                    });
+                    cols[1].label(egui::RichText::new("🖱 You can also drag to pan and scroll to zoom on the video").size(11.0).color(muted));
                 });
 
                 ui.add_space(20.0);
 
                 // Footer
                 ui.horizontal(|ui| {
-                    if ui.button("⟳ Reset Default").clicked() {
+                    if ui.button("⟳ Reset lens").clicked() {
                         self.lens_k1 = QUEST3_K1;
                         self.lens_k2 = QUEST3_K2;
                         self.rotation_deg = QUEST3_TILT;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let close_btn = egui::Button::new(
-                            egui::RichText::new("Apply & Close")
+                            egui::RichText::new("Done")
                                 .strong()
                                 .color(Color32::WHITE),
                         )
@@ -1840,27 +1283,27 @@ fn auto_bit_rate(size: u32, fps: u32) -> u32 {
 
 /// The live audio waveform: a peak envelope of the last few seconds, newest at
 /// the right. Greyed when the speakers are muted (it's still being captured).
-fn draw_waveform(ui: &mut egui::Ui, muted: bool) {
+fn draw_waveform(ui: &mut egui::Ui, muted: bool, size: egui::Vec2) {
     let peaks = crate::audioplay::scope_snapshot();
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, Color32::from_black_alpha(90));
+    painter.rect_filled(rect, 6.0, Color32::from_black_alpha(90));
     let mid = rect.center().y;
     painter.line_segment(
         [pos2(rect.left(), mid), pos2(rect.right(), mid)],
-        egui::Stroke::new(1.0, Color32::from_white_alpha(20)),
+        egui::Stroke::new(1.0f32, Color32::from_white_alpha(20)),
     );
 
     let color = if muted {
         Color32::from_gray(110)
     } else {
-        Color32::from_rgb(0x4c, 0xd0, 0xff)
+        Color32::from_rgb(0xa7, 0x8b, 0xfa)
     };
     if peaks.is_empty() {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "no audio",
+            "waiting for sound…",
             egui::FontId::proportional(11.0),
             Color32::from_gray(120),
         );
@@ -1881,14 +1324,14 @@ fn draw_waveform(ui: &mut egui::Ui, muted: bool) {
             let x = rect.left() + c as f32 + 0.5;
             let y0 = mid - hi.clamp(-1.0, 1.0) * half;
             let y1 = (mid - lo.clamp(-1.0, 1.0) * half).max(y0 + 1.0);
-            painter.line_segment([pos2(x, y0), pos2(x, y1)], egui::Stroke::new(1.0, color));
+            painter.line_segment([pos2(x, y0), pos2(x, y1)], egui::Stroke::new(1.0f32, color));
         }
     }
     if muted {
         painter.text(
             rect.right_top() + vec2(-6.0, 4.0),
             egui::Align2::RIGHT_TOP,
-            "🔇 muted · still recording audio",
+            "🔇 muted on this PC",
             egui::FontId::proportional(10.0),
             Color32::from_gray(150),
         );
@@ -2087,7 +1530,11 @@ mod test_layout {
             persisted: Config::default(),
             dirty_since: None,
             settings_open: false,
+            mode: Mode::Flat,
+            popped_out: false,
+            custom_quality: true,
         };
+        let expected = ui::SIDEBAR_W + 2.0; // plus the 1px border each side
 
         // 1. Idle state
         let _ = ctx.run_ui(Default::default(), |ui| {
@@ -2095,7 +1542,7 @@ mod test_layout {
             app.sidebar(ui);
             let after = ui.available_rect_before_wrap().min.x;
             let used = after - before;
-            assert!((used - 302.0).abs() < 0.1, "Sidebar idle width expanded beyond expected: got {used}");
+            assert!((used - expected).abs() < 0.1, "Sidebar idle width expanded beyond expected: got {used}");
         });
 
         // 2. Streaming + Spout + VCam state
@@ -2107,7 +1554,7 @@ mod test_layout {
             app.sidebar(ui);
             let after = ui.available_rect_before_wrap().min.x;
             let used = after - before;
-            assert!((used - 302.0).abs() < 0.1, "Sidebar streaming width expanded beyond expected: got {used}");
+            assert!((used - expected).abs() < 0.1, "Sidebar streaming width expanded beyond expected: got {used}");
         });
     }
 
@@ -2160,6 +1607,9 @@ mod test_layout {
             persisted: Config::default(),
             dirty_since: None,
             settings_open: true,
+            mode: Mode::Flat,
+            popped_out: false,
+            custom_quality: false,
         };
 
         // Modal is open

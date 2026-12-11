@@ -25,6 +25,8 @@ pub struct Config {
     pub audio_output_device: String,
     /// Remembered wireless-adb addresses (ip:port) for quick reconnect.
     pub remotes: Vec<String>,
+    /// Last chosen view: "flat", "panel" or "audio".
+    pub mode: String,
 }
 
 impl Default for Config {
@@ -43,6 +45,7 @@ impl Default for Config {
             audio: false,
             audio_output_device: String::new(),
             remotes: Vec::new(),
+            mode: "flat".into(),
         }
     }
 }
@@ -79,6 +82,7 @@ impl Config {
                 "max_fps" => c.max_fps = v.parse().unwrap_or(c.max_fps),
                 "audio" => c.audio = v == "true",
                 "audio_output_device" => c.audio_output_device = v.to_string(),
+                "mode" => c.mode = v.to_string(),
                 "remote" => {
                     let r = v.to_string();
                     if !r.is_empty() && !c.remotes.contains(&r) {
@@ -104,7 +108,8 @@ impl Config {
              bitrate_mbps={}\n\
              max_fps={}\n\
              audio={}\n\
-             audio_output_device={}\n",
+             audio_output_device={}\n\
+             mode={}\n",
             self.lens_correct,
             self.lens_k1,
             self.lens_k2,
@@ -119,6 +124,7 @@ impl Config {
             self.max_fps,
             self.audio,
             self.audio_output_device,
+            self.mode,
         );
         let mut body = body;
         for r in &self.remotes {
